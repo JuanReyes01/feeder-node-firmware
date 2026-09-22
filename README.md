@@ -15,8 +15,7 @@ apart on a link that has to stay in lockstep.
 This README covers building and running the firmware. Everything else lives once, in
 [cicg-feeder-project](https://github.com/JuanReyes01/cicg-feeder-project):
 
-- [Requirements](https://github.com/JuanReyes01/cicg-feeder-project/blob/main/docs/requirements/trap-network-requirements.md)
-- [Architecture](https://github.com/JuanReyes01/cicg-feeder-project/blob/main/docs/architecture/overview.md)
+- [Design](https://github.com/JuanReyes01/cicg-feeder-project/blob/main/docs/design.md) — requirements, architecture and roadmap
 - [Node ↔ station protocol](https://github.com/JuanReyes01/cicg-feeder-project/blob/main/docs/protocol/messages.md) — the contract this repository implements and does not change on its own
 - [Wiring and pinout](https://github.com/JuanReyes01/cicg-feeder-project/blob/main/docs/hardware/wiring.md) — read this before connecting anything
 

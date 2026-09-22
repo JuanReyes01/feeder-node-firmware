@@ -2,13 +2,17 @@
 
 ESP-IDF firmware for the trap node of the CICG feeder project.
 
-The trap node is an ESP32 added to a feeder that already works. It does **not** read the RFID module
-itself and it does **not** log anything: it listens in on the serial line the reader already drives
-towards the Feather M0, matches what it hears against a list of target tags, fires the servo and
-talks to the field station over the radio.
+The trap node is a single ESP32 that does everything at the feeder: it reads the RFID module over
+UART, writes every reading to an SD card in the format the analysis pipeline ingests, matches reads
+against a list of target tags, fires the servo and talks to the field station over the radio.
 
-The Feather keeps logging to its SD card, unmodified and unaware. That separation is deliberate: a
-bug here must never be able to cost a reading.
+It replaces the Feather M0 that used to do the logging half, and **reuses that stack's Adalogger
+FeatherWing** — a microSD socket on SPI plus a PCF8523 RTC on I²C, with no microcontroller of its
+own, so it wires straight to the ESP32.
+
+That makes the scientific record this firmware's responsibility. A bug here can cost readings that
+years of study depend on, which is why the logging phase is gated on agreeing, file for file, with
+the Feather it replaces.
 
 ## Where the rest of the project is documented
 
@@ -26,7 +30,8 @@ two buttons. Target state, one binary:
 
 ```
 components/
-  rfid_tap/        listens on UART 19200 8E1, validates the Modbus frame's CRC16, yields 7-byte tags
+  rfid_reader/     listens on UART 19200 8E1, validates the Modbus frame's CRC16, yields 7-byte tags
+  reading_log/     SD card writes in the ingest CSV format, plus PCF8523 time
   node_link/       the radio behind an interface: ESP-NOW now, LoRa later
   node_config/     NVS: node id, target tags and their version, arm state
   trap_servo/      LEDC servo control, today's main.c logic
@@ -34,8 +39,7 @@ src/
   main.c           wiring the components together
 ```
 
-ESP-IDF picks up a `components/` directory automatically, so no build gymnastics are needed. The
-firmware never transmits on the reader's UART — see `rfid_tap`'s note below.
+ESP-IDF picks up a `components/` directory automatically, so no build gymnastics are needed.
 
 ## Build
 
@@ -48,12 +52,12 @@ pio device monitor             # 115200 baud
 `backup/esp32-original-firmware-4mb.bin` is the factory image read off the first dev board before it
 was flashed. Keep it.
 
-## Why `rfid_tap` only ever listens
+## Why `rfid_reader` only ever listens
 
 The original logger firmware never writes to the reader — `rfid.cpp` contains no `Serial1.write()`.
 It enables the module and reads whatever it emits. So the module pushes a frame on its own whenever
 it reads a tag, and no Modbus master is needed here: parse the frame, check the CRC, take the seven
 tag bytes.
 
-It also means this firmware **must not** transmit on that line. The reader belongs to the Feather;
-two boards driving one device is how a working logger stops working.
+So the reader needs no commands at all. The only line this firmware drives towards it is the
+high-side power switch that restores the original's `RFID_EN` gating.

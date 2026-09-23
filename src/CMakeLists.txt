@@ -1,3 +1,6 @@
 idf_component_register(SRCS "main.c"
+                            "../apps/reader/main.c"
+                            "../apps/release/main.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES esp_driver_gpio esp_driver_uart esp_timer rfid_frame)
+                       PRIV_REQUIRES esp_driver_gpio esp_driver_uart esp_driver_ledc
+                                     esp_timer nvs_flash rfid_frame link_frame trigger_link)

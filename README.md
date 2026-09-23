@@ -1,12 +1,17 @@
 # feeder-node-firmware
 
-ESP-IDF firmware for the trap node of the CICG feeder project.
+ESP-IDF firmware for the two devices at a feeder. One repository, two binaries:
 
-The trap node is a single ESP32 that does everything at the feeder: it reads the RFID module over
-UART, writes every reading to an SD card in the format the analysis pipeline ingests, matches reads
-against a list of target tags, fires the servo and talks to the field station over the radio.
+- **reader** (device 1) — reads the RFID module over UART, writes every reading to an SD card in the
+  format the analysis pipeline ingests, matches reads against a list of target tags, tells the
+  release to fire, and talks to the field station.
+- **release** (device 2) — waits for its paired reader and moves the servo. No reader, no card, no
+  clock, no decisions.
 
-It replaces the Feather M0 that used to do the logging half, and **reuses that stack's Adalogger
+They share the frame format, the configuration store and the radio layer, which is why they live
+together. They share no wire: everything between the two devices goes over ESP-NOW.
+
+The reader replaces the Feather M0 that used to do the logging, and **reuses that stack's Adalogger
 FeatherWing** — a microSD socket on SPI plus a PCF8523 RTC on I²C, with no microcontroller of its
 own, so it wires straight to the ESP32.
 
@@ -32,14 +37,21 @@ two buttons. Target state, one binary:
 components/
   rfid_reader/     listens on UART 19200 8E1, validates the Modbus frame's CRC16, yields 7-byte tags
   reading_log/     SD card writes in the ingest CSV format, plus PCF8523 time
-  node_link/       the radio behind an interface: ESP-NOW now, LoRa later
-  node_config/     NVS: node id, target tags and their version, arm state
+  trigger_link/    ESP-NOW between the paired devices: FIRE, FIRED, PING
+  station_link/    the station radio behind an interface: ESP-NOW now, LoRa later
+  node_config/     NVS: device id, pairing, target tags and their version, arm state
   trap_servo/      LEDC servo control, today's main.c logic
-src/
-  main.c           wiring the components together
+apps/
+  reader/          device 1
+  release/         device 2
 ```
 
-ESP-IDF picks up a `components/` directory automatically, so no build gymnastics are needed.
+ESP-IDF picks up a `components/` directory automatically. How one repository produces two binaries
+under PlatformIO — one project per app sharing `EXTRA_COMPONENT_DIRS`, or one project that selects
+its app at build time — is a spike to settle before writing component code, not after.
+
+`trigger_link` and `station_link` are separate on purpose. They share a frame format and nothing
+else: one is tuned for milliseconds, the other for delivery over hours.
 
 ## Build
 

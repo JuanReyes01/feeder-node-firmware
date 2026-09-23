@@ -30,8 +30,12 @@ This README covers building and running the firmware. Everything else lives once
 
 ## Layout
 
-Current state: a single PlatformIO/ESP-IDF app in `src/main.c` that arms and fires the servo from
-two buttons — the seed of `apps/release`. Target state:
+Current state (P0): `src/main.c` is the **reader** app — it listens to the RFID module and prints
+every tag. The two-button servo prototype now sits in `apps/release/main.c`, unbuilt, waiting for
+P1; its history is intact in git. How one repository produces two binaries is the spike to settle
+when P1 needs both at once.
+
+Target state:
 
 ```
 components/

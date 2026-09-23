@@ -141,6 +141,32 @@ static void test_silence_after_a_truncated_frame_saves_the_next(void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(TAG, tag_out, RFID_TAG_BYTES);
 }
 
+/* Captured from the real module on the bench, 2026-09-23. It carries TWELVE
+ * data bytes, not seven: the tag first, then five the module pads with. The
+ * original firmware accepted any length and read the first seven bytes, which
+ * is exactly why it worked and why narrowing it to seven was a mistake. */
+static void test_the_real_frame_from_the_bench(void)
+{
+    const uint8_t captured[] = {
+        0x03, 0x03, 0x0C,                                     /* id, function, 12 bytes */
+        0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,             /* the tag */
+        0x00, 0x00, 0x00, 0x00, 0x00,                         /* padding */
+        0xE5, 0x15,                                           /* CRC16, low byte first */
+    };
+    const uint8_t expected[RFID_TAG_BYTES] = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06};
+
+    TEST_ASSERT_EQUAL_INT(1, feed_all(captured, sizeof(captured)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, tag_out, RFID_TAG_BYTES);
+}
+
+/* A count too small to hold a tag is not a frame we can use. */
+static void test_a_frame_shorter_than_a_tag_is_rejected(void)
+{
+    uint8_t stream[] = {RFID_DEFAULT_DEVICE_ID, 0x03, 0x04, 0, 0, 0, 0, 0, 0};
+
+    TEST_ASSERT_EQUAL_INT(0, feed_all(stream, sizeof(stream)));
+}
+
 /* A corrupt count byte must never walk past the buffer. */
 static void test_an_impossible_length_is_rejected(void)
 {
@@ -161,6 +187,8 @@ int main(void)
     RUN_TEST(test_frames_back_to_back);
     RUN_TEST(test_a_truncated_frame_costs_one_and_then_recovers);
     RUN_TEST(test_silence_after_a_truncated_frame_saves_the_next);
+    RUN_TEST(test_the_real_frame_from_the_bench);
+    RUN_TEST(test_a_frame_shorter_than_a_tag_is_rejected);
     RUN_TEST(test_an_impossible_length_is_rejected);
     return UNITY_END();
 }

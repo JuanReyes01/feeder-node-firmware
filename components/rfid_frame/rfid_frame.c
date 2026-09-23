@@ -59,8 +59,12 @@ bool rfid_frame_feed(rfid_frame_parser_t *parser, uint8_t byte,
             return false;
 
         case 2: {
+            /* The module sends twelve data bytes, not seven: the tag first and
+             * then padding. Accept any count that can hold a tag and still fit
+             * the buffer, exactly as the original firmware did — narrowing this
+             * to seven is what kept the bench silent for an afternoon. */
             uint16_t total = (uint16_t)byte + RFID_OVERHEAD;
-            if (byte != RFID_TAG_BYTES || total > RFID_FRAME_MAX) {
+            if (byte < RFID_TAG_BYTES || total > RFID_FRAME_MAX) {
                 parser->pos = 0;
                 continue;
             }

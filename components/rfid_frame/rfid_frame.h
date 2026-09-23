@@ -5,7 +5,9 @@
  *
  *     [device_id][0x03][byte_count][ ... data ... ][crc_lo][crc_hi]
  *
- * with a 7-byte tag as the data and a CRC16/MODBUS over everything before it.
+ * with a CRC16/MODBUS over everything before it. The data begins with the
+ * 7-byte tag; the module observed on the bench sends twelve bytes, padding the
+ * rest with zeros, so the count is read from the frame and never assumed.
  *
  * This file is plain C on purpose: no ESP-IDF, no hardware, so the parser runs
  * and is tested on the host.

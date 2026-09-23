@@ -31,7 +31,7 @@ This README covers building and running the firmware. Everything else lives once
 ## Layout
 
 Current state: a single PlatformIO/ESP-IDF app in `src/main.c` that arms and fires the servo from
-two buttons. Target state, one binary:
+two buttons — the seed of `apps/release`. Target state:
 
 ```
 components/

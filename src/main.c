@@ -108,6 +108,17 @@ void app_main(void)
         }
 
         quiet_periods = 0;
+
+        /* P0 is a bring-up phase: show the raw bytes too. If they arrive but
+         * never become a tag, the problem is the baud, the parity or the
+         * device address — and only the raw dump can tell us which. */
+        char hex[RX_CHUNK * 3 + 1];
+        int n = len < RX_CHUNK ? len : RX_CHUNK;
+        for (int i = 0; i < n; i++) {
+            snprintf(&hex[i * 3], 4, "%02X ", chunk[i]);
+        }
+        ESP_LOGI(TAG, "rx %d bytes: %s", len, hex);
+
         for (int i = 0; i < len; i++) {
             if (rfid_frame_feed(&parser, chunk[i], tag)) {
                 log_tag(tag, ++tags);

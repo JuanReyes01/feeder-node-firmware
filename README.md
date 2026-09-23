@@ -38,7 +38,7 @@ components/
   rfid_reader/     listens on UART 19200 8E1, validates the Modbus frame's CRC16, yields 7-byte tags
   reading_log/     SD card writes in the ingest CSV format, plus PCF8523 time
   trigger_link/    ESP-NOW between the paired devices: FIRE, FIRED, PING
-  station_link/    the station radio behind an interface: ESP-NOW now, LoRa later
+  station_link/    the station link behind an interface: ESP-NOW in the prototype, LoRa only if the site survey says so
   node_config/     NVS: device id, pairing, target tags and their version, arm state
   trap_servo/      LEDC servo control, today's main.c logic
 apps/

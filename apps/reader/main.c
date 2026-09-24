@@ -15,6 +15,31 @@
  * flashed and console-logged through (UART0) -- see station_uart_init()'s
  * comment for why that is not "free" the way P1's assumption first read.
  *
+ * The architecture consequence of the arm/fire cycle landing on device 2
+ * (components/trap_cycle): THIS FILE NO LONGER DECIDES WHETHER THE TRAP IS
+ * ARMED. Before that cycle existed, node_state's `armed` bit was this
+ * file's own flag, flipped by an ARM/DISARM downlink. That can no longer be
+ * true -- the trap is armed because the release's servo is physically
+ * holding against its stop, and only the release can know that. So:
+ *
+ *   - apply_release_state() mirrors whatever LINK_MSG_RELEASE_STATE last
+ *     reported into node_state, by calling the same
+ *     station_node_state_arm()/disarm()/mark_fired() this file already had
+ *     -- their own FIRED/FAULT guards, unchanged, are what stop a stale or
+ *     reordered mirror update from clobbering a fault already reported or a
+ *     capture already confirmed.
+ *   - ARM can no longer arm anything: no downlink can stand in for a person
+ *     placing the cord. Silently dropping it was rejected -- the operator's
+ *     command would then sit "pending" on the station's page forever, the
+ *     same stale, unexplained state docs/pending.md already names as this
+ *     project's worst failure shape -- so it is answered with a FAULT
+ *     uplink instead (STATION_FAULT_ARM_REQUIRES_PRESENCE), the one uplink
+ *     channel this firmware has that actually reaches the operator.
+ *   - DISARM is now real: forwarded to the release over the trigger link
+ *     (LINK_MSG_DISARM), which releases the mechanism -- without recording
+ *     a capture -- rather than this file merely flipping a local bit while
+ *     a wound servo keeps stalling against its stop.
+ *
  * Not here yet: the SD record and SET_TARGETS (a real target list).
  *
  * The RFID module is never commanded. It pushes a frame whenever it reads a
@@ -42,6 +67,7 @@
 #include "rfid_frame.h"
 #include "station_proto.h"
 #include "status_led.h"
+#include "trap_cycle.h"
 #include "trigger_link.h"
 
 static const char *TAG = "reader";
@@ -318,6 +344,47 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
     send_station_frame(STATION_MSG_FAULT, payload, (uint8_t)len);
 }
 
+/* RELEASE_STATE's payload width, this firmware's own choice: messages.md
+ * names `state, pack_mv, last_fire_id` for this message but, unlike the
+ * station link's uplink/downlink tables, does not pin widths for the
+ * trigger link. state(1) + pack_mv(2) matches apps/release/main.c's own
+ * encode_release_state(); last_fire_id is not implemented on either side
+ * yet (no fire_id on this wire at all -- see pending_capture.h's own header
+ * comment), so a shorter frame than this is treated as malformed rather
+ * than partially trusted. */
+#define RELEASE_STATE_PAYLOAD_BYTES 3
+
+/* Mirrors the release's own reported trap_cycle state into this node's
+ * station-facing node_state -- see this file's header comment on why the
+ * reader no longer decides "armed" on its own. Reuses
+ * station_node_state_arm()/disarm()/mark_fired() completely unchanged:
+ * their own FIRED/FAULT guards already protected the old ARM/DISARM
+ * downlink path from clobbering a fault this reader had already reported,
+ * or a capture it had already confirmed, and that same protection now
+ * applies to the release's own reports instead. TRAP_CYCLE_ARMING has no
+ * uplink state of its own (messages.md's `state` byte is idle/armed/fired/
+ * fault only): reporting it as not-yet-armed, via disarm(), is the honest
+ * choice -- the mechanism has not reached its stop yet, so claiming ARMED
+ * before it does would be exactly the "state that was true once, presented
+ * as true now" docs/pending.md warns against, just run backwards in time
+ * instead of forwards. */
+static void apply_release_state(uint8_t release_state)
+{
+    switch (release_state) {
+    case TRAP_CYCLE_ARMED:
+        station_node_state_arm(&node_state);
+        break;
+    case TRAP_CYCLE_FIRED:
+        station_node_state_mark_fired(&node_state);
+        break;
+    case TRAP_CYCLE_IDLE:
+    case TRAP_CYCLE_ARMING:
+    default:
+        station_node_state_disarm(&node_state);
+        break;
+    }
+}
+
 /* Drains whatever the release has said. Called with no wait, from the loop. */
 static void service_the_link(void)
 {
@@ -364,22 +431,35 @@ static void service_the_link(void)
                 send_fault(STATION_FAULT_SERVO_STALLED, frame.payload, detail_len);
                 ESP_LOGW(TAG, "the release could not fire");
             }
-        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE && !paired) {
-            /* A late answer to a discovery ping. discover_release() only
-             * listened for five seconds at boot, so a release that was still
-             * starting -- or simply not powered yet -- could never be paired
-             * with afterwards, and the reader would spend the rest of its life
-             * reading tags and firing nothing. Pairing is not a boot-time
-             * event: accept the reply whenever it arrives. */
-            memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-            paired = true;
-            peer_liveness_mark_contact(&release_liveness, rx.received_us);
-            ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
-                     release_mac[0], release_mac[1], release_mac[2],
-                     release_mac[3], release_mac[4], release_mac[5]);
+        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE) {
+            if (!paired) {
+                /* A late answer to a discovery ping. discover_release() only
+                 * listened for five seconds at boot, so a release that was
+                 * still starting -- or simply not powered yet -- could
+                 * never be paired with afterwards, and the reader would
+                 * spend the rest of its life reading tags and firing
+                 * nothing. Pairing is not a boot-time event: accept the
+                 * reply whenever it arrives. */
+                memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+                paired = true;
+                peer_liveness_mark_contact(&release_liveness, rx.received_us);
+                ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
+                         release_mac[0], release_mac[1], release_mac[2],
+                         release_mac[3], release_mac[4], release_mac[5]);
+            }
+            /* else, while already paired: this function's own top (any
+             * frame from the paired release is proof of contact) already
+             * covered liveness -- this reply's only remaining job is the
+             * mirroring below. */
+
+            /* A short or empty payload is treated as malformed, not
+             * partially trusted -- see RELEASE_STATE_PAYLOAD_BYTES's own
+             * comment. link_frame_decode() guarantees frame.payload is
+             * non-NULL whenever frame.payload_len > 0. */
+            if (frame.payload_len >= RELEASE_STATE_PAYLOAD_BYTES) {
+                apply_release_state(frame.payload[0]);
+            }
         }
-        /* else, while already paired: RELEASE_STATE is just a keepalive
-         * reply, and the mark_contact() above already covered it. */
     }
 }
 
@@ -447,6 +527,22 @@ static void maybe_ping_for_release(void)
     }
 }
 
+/* Forwards a DISARM downlink to the paired release over the trigger link --
+ * see this file's header comment for why this must be real. If no release
+ * is currently paired, there is nowhere to send it: this is not reported as
+ * a fresh fault here, since check_release_liveness() (called every loop
+ * pass) already reports STATION_FAULT_RELEASE_UNREACHABLE continuously for
+ * as long as that stays true, and a second, identical uplink from this call
+ * site would only be noise. */
+static void forward_disarm_to_release(void)
+{
+    if (!paired) {
+        ESP_LOGW(TAG, "DISARM downlink: no release paired, nothing to forward it to");
+        return;
+    }
+    trigger_link_send(release_mac, LINK_MSG_DISARM, NULL, 0);
+}
+
 /* Drains whatever the station has sent, with no wait, from the loop -- same
  * shape as service_the_link() above. ARM/DISARM are the only downlink types
  * this slice understands; everything else (ACK included) is dropped
@@ -478,14 +574,35 @@ static void service_station_link(void)
             station_arm_t arm;
             if (station_decode_arm(frame.payload, frame.payload_len, &arm)) {
                 /* expires_epoch is ignored: TIME_SYNC is out of scope, so
-                 * this node has no clock to expire against yet -- an ARM
-                 * with an expiry behaves exactly like one with none. */
+                 * this node has no clock to expire against yet -- moot
+                 * anyway, since ARM no longer arms anything remotely (see
+                 * below). */
                 (void)arm;
-                station_node_state_arm(&node_state);
+                /* ARM can no longer arm anything: see this file's own
+                 * header comment -- the servo only winds because a person
+                 * places the cord and presses the button on device 2, and
+                 * no downlink can stand in for that. Silently dropping the
+                 * command was rejected: the operator's ARM would then sit
+                 * "pending" on the station's page forever, with nothing
+                 * ever explaining why -- the same stale, unexplained state
+                 * docs/pending.md already names as this project's worst
+                 * failure shape. FAULT is the only uplink this slice
+                 * implements that reaches the operator at all, so it is
+                 * reused here -- not because a device is broken, but
+                 * because it is the one channel honest enough to say "this
+                 * did not happen, and here is why" instead of leaving the
+                 * page silent. See STATION_FAULT_ARM_REQUIRES_PRESENCE's
+                 * own comment for the tradeoff this makes. */
+                send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, NULL, 0);
+                ESP_LOGW(TAG, "ARM downlink rejected: arming needs a person at the trap");
             }
         } else if (frame.msg_type == STATION_MSG_DISARM) {
             if (station_decode_disarm(frame.payload, frame.payload_len)) {
-                station_node_state_disarm(&node_state);
+                /* DISARM forwards to the release: only it can command the
+                 * servo, and this node no longer keeps an armed bit of its
+                 * own to fake standing down with -- see this file's own
+                 * header comment. */
+                forward_disarm_to_release();
             }
         }
     }
@@ -536,10 +653,12 @@ static void service_station_link(void)
  * (reader) pinout uses GPIO27/14 (module TXD), GPIO4 (module LED), GPIO25
  * (module power), GPIO2 (status LED) and UART0's own pins (the station
  * link) -- GPIO33 appears nowhere in that table. It IS listed under
- * device 2 (release)'s pinout, as that board's bench "trigger button", but
- * device 1 and device 2 are separate ESP32s that "share no wire at all"
- * (wiring.md's own words) -- a pin number used on the other physical board
- * does not collide with this one.
+ * device 2 (release)'s pinout, as that board's own arm button
+ * (apps/release/main.c's ARM_BUTTON_GPIO -- originally the two-button bench
+ * prototype's trigger button, repurposed once the trigger button itself was
+ * removed), but device 1 and device 2 are separate ESP32s that "share no
+ * wire at all" (wiring.md's own words) -- a pin number used on the other
+ * physical board does not collide with this one.
  *
  * GPIO32/33 double as the ESP32's optional external 32.768 kHz RTC
  * crystal input on boards that have one fitted. Not a risk here: every

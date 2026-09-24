@@ -72,11 +72,28 @@
  * list; appended after the four so a future numbering that adopts
  * messages.md's list unchanged only has to add a value, never renumber
  * one already sent by a fielded node. */
-#define STATION_FAULT_READER_SILENT       0
-#define STATION_FAULT_SERVO_STALLED       1
-#define STATION_FAULT_SD_FAILURE          2
-#define STATION_FAULT_CLOCK_UNSET         3
-#define STATION_FAULT_RELEASE_UNREACHABLE 4
+#define STATION_FAULT_READER_SILENT           0
+#define STATION_FAULT_SERVO_STALLED           1
+#define STATION_FAULT_SD_FAILURE              2
+#define STATION_FAULT_CLOCK_UNSET             3
+#define STATION_FAULT_RELEASE_UNREACHABLE     4
+/* A sixth cause, added alongside this file's own ARM/DISARM rework: ARM can
+ * no longer arm anything remotely (a person has to place the cord and press
+ * the button at the trap -- see apps/reader/main.c's own header comment),
+ * so an incoming ARM downlink is rejected rather than quietly actioned.
+ * Silently dropping it was ruled out: the operator's command would then sit
+ * "pending" on the station's page forever, with nothing ever explaining why
+ * -- the same stale, unexplained state docs/pending.md already names as
+ * this project's worst failure shape. FAULT is the only uplink this
+ * firmware implements that reaches the operator at all, so it is reused
+ * here to say "this did not happen, and here is why" -- not because a
+ * device is broken. This is an honest use of an imperfect vocabulary: the
+ * station's own ingest.py sets state=FAULT for any FAULT message
+ * regardless of code, which is not quite the right label for "a command
+ * was correctly refused", but it is a real, working signal instead of
+ * silence, and feeder-field-station is out of scope for this firmware
+ * change to improve further. */
+#define STATION_FAULT_ARM_REQUIRES_PRESENCE   5
 
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),

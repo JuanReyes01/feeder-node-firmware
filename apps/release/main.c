@@ -9,6 +9,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -16,6 +17,7 @@
 #include "freertos/task.h"
 
 #include "link_frame.h"
+#include "status_led.h"
 #include "trigger_link.h"
 
 static const char *TAG = "release";
@@ -38,6 +40,21 @@ static const char *TAG = "release";
 /* How long to stay fired before returning to rest, so the bench can fire again
  * without a person resetting it. The real trap is reset on site. */
 #define RESET_AFTER_MS      3000
+
+/* Onboard LED on most ESP32 DevKit v1 boards. wiring.md reserves exactly this
+ * pin for the release's status LED, and this file's only other pin is
+ * SERVO_GPIO (26) -- GPIO2 is free. Overridable from the build, matching
+ * apps/reader's STATUS_LED_GPIO. */
+#ifndef STATUS_LED_GPIO
+#define STATUS_LED_GPIO     2
+#endif
+
+/* This device has no armed state of its own -- it only ever waits and moves
+ * a servo on command. Pairing here means "a reader has said hello", tracked
+ * the moment a PING answers our LINK_MSG_RELEASE_STATE reply: see the
+ * LINK_MSG_PING case below. Nothing ever sets this back to false; a release
+ * that has ever heard from a reader has no reason to forget it. */
+static bool paired = false;
 
 static uint32_t angle_to_pulse_us(int angle)
 {
@@ -80,6 +97,34 @@ static void servo_init(void)
     servo_write(ANGLE_REST);
 }
 
+static void status_led_gpio_init(void)
+{
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << STATUS_LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io));
+    ESP_ERROR_CHECK(gpio_set_level(STATUS_LED_GPIO, 0));
+}
+
+/* One decision, one write, once per loop pass -- no task, no timer.
+ *
+ * This device is never ARMED: STATUS_LED_ARMED is a real mode in the shared
+ * component, but reusing it here for "paired" would let the release's LED
+ * claim the one thing the reader's solid light actually means -- the trap is
+ * primed to fire -- which is never true of this board. IDLE ("alive and
+ * waiting") is the honest read once paired, and it keeps solid-on meaning
+ * exactly one thing across both devices sitting at the same trap. */
+static void update_status_led(void)
+{
+    status_led_mode_t mode = paired ? STATUS_LED_IDLE : STATUS_LED_UNPAIRED;
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);
+}
+
 /* Moves the arm and reports how long the movement took to command. */
 static uint16_t fire_servo(void)
 {
@@ -93,12 +138,33 @@ void release_main(void)
     ESP_LOGI(TAG, "P1: waiting for a reader to tell me to fire");
 
     servo_init();
+    status_led_gpio_init();
+
+#ifdef RELEASE_SERVO_SELFTEST
+    /* Bring-up only: prove the servo, its pack and the PWM wire before anything
+     * upstream of them is suspected. servo_init() already parks the arm at
+     * ANGLE_REST, but a park is a small move that is easy to miss -- this
+     * sweeps rest/fired three times so there is nothing to interpret: either
+     * the arm moves or it does not, and whatever is wrong is on this board. */
+    for (int i = 0; i < 3; i++) {
+        ESP_LOGI(TAG, "selftest %d/3: fired (%d deg)", i + 1, ANGLE_FIRED);
+        servo_write(ANGLE_FIRED);
+        vTaskDelay(pdMS_TO_TICKS(900));
+        ESP_LOGI(TAG, "selftest %d/3: rest  (%d deg)", i + 1, ANGLE_REST);
+        servo_write(ANGLE_REST);
+        vTaskDelay(pdMS_TO_TICKS(900));
+    }
+    ESP_LOGI(TAG, "selftest done -- if the arm never moved, the fault is here");
+#endif
+
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
 
     int64_t fired_at = 0;
     bool fired = false;
 
     for (;;) {
+        update_status_led();
+
         trigger_link_rx_t rx;
         if (!trigger_link_receive(&rx, 100)) {
             if (fired && (esp_timer_get_time() - fired_at) / 1000 > RESET_AFTER_MS) {
@@ -118,9 +184,13 @@ void release_main(void)
         switch (frame.msg_type) {
         case LINK_MSG_PING:
             /* Answer whoever is looking for a release, so the reader learns our
-             * MAC without anybody copying it by hand. */
+             * MAC without anybody copying it by hand. A reader that PINGs is a
+             * reader that exists: that is this device's whole notion of
+             * "paired", since it keeps no peer list of its own to check
+             * against. */
             ESP_LOGI(TAG, "PING from %02X:%02X:%02X:%02X:%02X:%02X",
                      rx.peer[0], rx.peer[1], rx.peer[2], rx.peer[3], rx.peer[4], rx.peer[5]);
+            paired = true;
             trigger_link_send(rx.peer, LINK_MSG_RELEASE_STATE, NULL, 0);
             break;
 

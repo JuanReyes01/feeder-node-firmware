@@ -34,6 +34,7 @@
 #include "link_frame.h"
 #include "rfid_frame.h"
 #include "station_proto.h"
+#include "status_led.h"
 #include "trigger_link.h"
 
 static const char *TAG = "reader";
@@ -143,8 +144,42 @@ static void service_the_link(void)
         } else if (frame.msg_type == LINK_MSG_FIRE_FAILED) {
             ESP_LOGW(TAG, "the release could not fire");
             awaiting_fired = false;
+        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE && !paired) {
+            /* A late answer to a discovery ping. discover_release() only
+             * listened for five seconds at boot, so a release that was still
+             * starting -- or simply not powered yet -- could never be paired
+             * with afterwards, and the reader would spend the rest of its life
+             * reading tags and firing nothing. Pairing is not a boot-time
+             * event: accept the reply whenever it arrives. */
+            memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+            paired = true;
+            ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
+                     release_mac[0], release_mac[1], release_mac[2],
+                     release_mac[3], release_mac[4], release_mac[5]);
         }
     }
+}
+
+/* Keeps asking, quietly, for as long as nobody has answered. One broadcast
+ * every few seconds costs nothing and removes the single most brittle thing
+ * about the bench setup: that the two boards had to be started in the right
+ * order. The reply is picked up by service_the_link() above, so this never
+ * blocks the loop that is reading tags. */
+#define REDISCOVER_EVERY_MS 5000
+
+static void maybe_ping_for_release(void)
+{
+    static int64_t last_ping_us = 0;
+
+    if (paired) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (last_ping_us != 0 && (now - last_ping_us) / 1000 < REDISCOVER_EVERY_MS) {
+        return;
+    }
+    last_ping_us = now;
+    trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
 }
 
 /* The station link rides UART0, the pins already wired to the board's onboard
@@ -332,9 +367,20 @@ static void service_station_link(void)
 /* Reader TXD into UART2 RX. Nothing is wired to the module's RXD: see the
  * wiring document. */
 #define READER_UART        UART_NUM_2
+/* Overridable from the build so the wire can be moved to another pin without
+ * editing this file: a bring-up test that tells a dead GPIO input apart from a
+ * module that is not transmitting needs to try a second pin, and hardcoding
+ * the first one is what makes that awkward. */
+#ifndef READER_RX_GPIO
 #define READER_RX_GPIO     27
+#endif
 #define READER_TX_GPIO     UART_PIN_NO_CHANGE
+#ifndef READER_BAUD
 #define READER_BAUD        19200
+#endif
+#ifndef READER_PARITY
+#define READER_PARITY      UART_PARITY_EVEN
+#endif
 
 /* High-side switch that powers the module, standing in for the original
  * firmware's RFID_EN. Harmless when the module is on a bench supply. */
@@ -344,6 +390,16 @@ static void service_station_link(void)
  * it tells us whether the reader is alive and seeing the animal even when the
  * serial side is misbehaving. Two independent witnesses beat one. */
 #define READER_LED_GPIO    4
+
+/* Onboard LED on most ESP32 DevKit v1 boards. Confirmed free before use: not
+ * READER_RX_GPIO (14 in the real build), not READER_LED_GPIO (4), not
+ * READER_POWER_GPIO (25), not one of UART0's pins (the station link), and
+ * wiring.md itself only reserves GPIO2 for the release board's status LED --
+ * it lists nothing on the reader's own pinout. Overridable from the build the
+ * same way READER_RX_GPIO is. */
+#ifndef STATUS_LED_GPIO
+#define STATUS_LED_GPIO    2
+#endif
 
 /* A 12-byte frame takes about 7 ms at 19200 8E1, so a read that comes back
  * empty after this long is real silence on the line, not a gap inside a frame.
@@ -470,7 +526,13 @@ static void reader_uart_init(void)
     const uart_config_t config = {
         .baud_rate = READER_BAUD,
         .data_bits = UART_DATA_8_BITS,
-        .parity    = UART_PARITY_EVEN, /* the 'E' in 8E1, easy to miss */
+        /* The 'E' in 8E1, easy to miss. Overridable from the build: the
+         * original firmware's SERIAL_8E1 was read off *its* reader, and a
+         * module sourced elsewhere may not agree. A parity mismatch is worth
+         * being able to rule out in a rebuild rather than an argument -- it
+         * is one of the few faults that yields no bytes at all instead of
+         * corrupt ones, which is exactly what we are looking at. */
+        .parity    = READER_PARITY,
         .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
@@ -518,6 +580,107 @@ static void watch_reader_led(void)
     ESP_LOGI(TAG, "watching the module's LED on GPIO%d", READER_LED_GPIO);
 }
 
+static void status_led_gpio_init(void)
+{
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << STATUS_LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io));
+    ESP_ERROR_CHECK(gpio_set_level(STATUS_LED_GPIO, 0));
+}
+
+/* One decision, one write, once per loop pass -- no task, no timer. The mode
+ * is derived fresh from `paired` and the node's own armed state every call,
+ * rather than cached and updated on transition, because those two booleans
+ * already are the state; recomputing from them can never drift out of sync
+ * with what the rest of this file believes, which a separately-tracked
+ * "current mode" variable could. status_led_is_on() (components/status_led)
+ * does the actual blink-pattern arithmetic; this is only the GPIO write. */
+static void update_status_led(void)
+{
+    status_led_mode_t mode;
+    if (!paired) {
+        mode = STATUS_LED_UNPAIRED;
+    } else if (station_node_state_is_armed(&node_state)) {
+        mode = STATUS_LED_ARMED;
+    } else {
+        mode = STATUS_LED_IDLE;
+    }
+
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);
+}
+
+#ifdef READER_HUNT
+/* Bring-up only, and it never returns: find which pin the module's TXD is
+ * actually on, instead of deducing it.
+ *
+ * probe_rx_line() answers "is GPIO27 driven?" and scan_for_the_transmitter()
+ * answers "which pin is held high at boot?" -- both are single instants, and
+ * both were ambiguous here: a floating pin picks up ambient noise (9, then 31,
+ * then 51 edges across three boots) and a strapping pull-up looks exactly like
+ * an idle TXD. This asks the one question neither can: when a tag is passed,
+ * which pin carries the burst? At 19200 baud a frame is hundreds of
+ * transitions in a few milliseconds, so the real line stands a long way clear
+ * of ambient noise, and it correlates with the moment somebody's hand moves.
+ *
+ * Polled rather than interrupt-driven on purpose: fifteen ISRs firing on noise
+ * would drown the report we are trying to read. */
+static void hunt_for_the_transmitter(void)
+{
+    enum { PIN_COUNT = sizeof(SCAN_PINS) / sizeof(SCAN_PINS[0]) };
+
+    for (size_t i = 0; i < PIN_COUNT; i++) {
+        const gpio_config_t io = {
+            .pin_bit_mask = 1ULL << SCAN_PINS[i],
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&io));
+    }
+
+    ESP_LOGI(TAG, "hunting: pass the tag -- the TXD is whichever pin bursts");
+
+    int last[PIN_COUNT];
+    uint32_t edges[PIN_COUNT];
+
+    for (;;) {
+        for (size_t i = 0; i < PIN_COUNT; i++) {
+            last[i] = gpio_get_level(SCAN_PINS[i]);
+            edges[i] = 0;
+        }
+
+        /* Short windows, yielding between them: a multi-second busy loop on
+         * the main task starves the idle task and trips the watchdog. */
+        const int64_t until = esp_timer_get_time() + 500000;
+        while (esp_timer_get_time() < until) {
+            for (size_t i = 0; i < PIN_COUNT; i++) {
+                const int now = gpio_get_level(SCAN_PINS[i]);
+                if (now != last[i]) {
+                    edges[i]++;
+                    last[i] = now;
+                }
+            }
+        }
+
+        char line[220];
+        int n = 0;
+        for (size_t i = 0; i < PIN_COUNT && n < (int)sizeof(line) - 1; i++) {
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "%d:%lu ", SCAN_PINS[i],
+                          (unsigned long)edges[i]);
+        }
+        ESP_LOGI(TAG, "edges/500ms  %s", line);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+#endif
+
 static void log_tag(const uint8_t tag[RFID_TAG_BYTES], uint32_t count)
 {
     char hex[RFID_TAG_BYTES * 2 + 1];
@@ -535,11 +698,29 @@ void reader_main(void)
      * (scan_for_the_transmitter, probe_rx_line, the LED-edge report) -- they
      * still run every boot, just silently now. station_uart_init()'s comment
      * has the full reasoning. */
-#ifndef READER_DIAG
+    /* Two separate decisions, deliberately not one flag: a bring-up build may
+     * need the station link *and* the console at the same time. Sharing UART0
+     * corrupts the framed stream, which is useless for the station but
+     * perfectly readable for a person watching the log -- and being unable to
+     * see what the node thinks while the station link is running is what makes
+     * a fault like this one take hours. */
+#ifndef READER_KEEP_LOGS
     esp_log_set_vprintf(silence_console_logging);
+#endif
+#ifndef READER_DIAG
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
+#ifdef READER_START_ARMED
+    /* Bring-up only: the fire path is gated on `armed`, and in a build with no
+     * station link nothing can send ARM -- so without this the servo can never
+     * be exercised from a tag, and a correct gate looks like a broken radio.
+     * Arming here isolates tag -> servo from the station entirely. Never in a
+     * shipping build: a trap that arms itself on boot is the one behaviour S4
+     * exists to forbid. */
+    station_node_state_arm(&node_state);
+    ESP_LOGW(TAG, "BRING-UP: armed at boot, no station needed");
+#endif
     station_msg_id_seq_init(&station_msg_ids);
     cobs_stream_init(&station_rx_stream);
 
@@ -548,8 +729,16 @@ void reader_main(void)
 
     scan_for_the_transmitter();
     reader_power_on();
+#ifdef READER_HUNT
+    /* Give the module time to finish its own start-up before watching for its
+     * burst -- probe_rx_line() runs immediately after power-on and may well be
+     * measuring a module that has not begun driving its TXD yet. */
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    hunt_for_the_transmitter(); /* never returns */
+#endif
     probe_rx_line();
     watch_reader_led();
+    status_led_gpio_init();
     reader_uart_init();
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
@@ -565,7 +754,9 @@ void reader_main(void)
     uint32_t last_led_edges = 0;
 
     for (;;) {
+        update_status_led();
         service_the_link();
+        maybe_ping_for_release();
 #ifndef READER_DIAG
         service_station_link();
         maybe_send_heartbeat();

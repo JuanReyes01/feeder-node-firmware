@@ -1,0 +1,62 @@
+/* Status LED policy: given a mode and a monotonic clock reading, decides
+ * whether the LED should be lit right now.
+ *
+ * This exists because a full day of bring-up was lost to a state -- paired,
+ * armed, reading -- that existed only in a serial log the station link was
+ * already using. A person standing at the trap had no way to see what the
+ * node thought it was doing, and the node had no way to say so.
+ *
+ * It doubles as the live diagnostic for the "fires a couple of times, then
+ * stops" bug: watching this LED shows instantly whether a node that stopped
+ * firing is still armed or quietly fell out of it, which the serial log
+ * alone could not show without a cable at the trap.
+ *
+ * Deciding "on or off" is pure arithmetic on a millisecond counter -- no
+ * GPIO, no timer, no ESP-IDF -- so it is plain C and host-tested, exactly
+ * like rfid_frame takes bytes instead of reading a UART. The caller (an app
+ * under apps/) owns the one gpio_set_level() call and the one clock read
+ * per loop iteration; nothing here blocks or sleeps.
+ */
+#ifndef STATUS_LED_H
+#define STATUS_LED_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum {
+    /* Not paired yet (reader) or no PING heard yet (release): fast, even
+     * blink so "still searching" is obvious from across a room. */
+    STATUS_LED_UNPAIRED = 0,
+    /* Paired but not armed: a brief pulse once a second, so "alive and
+     * idle" is not mistaken for "off" or "dead" at a glance. */
+    STATUS_LED_IDLE,
+    /* Paired and armed (reader only -- the release has no armed state):
+     * solid on. */
+    STATUS_LED_ARMED,
+} status_led_mode_t;
+
+/* UNPAIRED: 4 Hz, 50% duty. Fast enough that even a fraction of a second of
+ * looking cannot confuse it with ARMED's solid light or IDLE's slow pulse --
+ * see status_led.c for the exact numbers this trades off. */
+#define STATUS_LED_UNPAIRED_PERIOD_MS 250u
+#define STATUS_LED_UNPAIRED_ON_MS     125u
+
+/* IDLE: one short pulse per second. The gap between pulses (900 ms) is
+ * shorter than a one-second observation window (1000 ms), so the pulse is
+ * guaranteed to fall inside any full second of watching -- the requirement
+ * that ruled out the more relaxed "every couple of seconds" this was first
+ * sketched as. */
+#define STATUS_LED_IDLE_PERIOD_MS 1000u
+#define STATUS_LED_IDLE_ON_MS     100u
+
+/* Decides whether the LED is lit at now_ms, a caller-supplied monotonic
+ * milliseconds reading (e.g. esp_timer_get_time() / 1000). No state is kept
+ * here and no wall-clock or mode-change instant is needed: the same
+ * (mode, now_ms) pair always yields the same answer, because every pattern
+ * below is a plain repeating cycle addressed by now_ms modulo its period,
+ * not by "time since the mode last changed". An unrecognised mode reads as
+ * off, the same "fail quiet, not fail convincing" choice rfid_frame and cobs
+ * make for malformed input. */
+bool status_led_is_on(status_led_mode_t mode, uint32_t now_ms);
+
+#endif /* STATUS_LED_H */

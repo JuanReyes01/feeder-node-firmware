@@ -535,8 +535,10 @@ void reader_main(void)
      * (scan_for_the_transmitter, probe_rx_line, the LED-edge report) -- they
      * still run every boot, just silently now. station_uart_init()'s comment
      * has the full reasoning. */
+#ifndef READER_DIAG
     esp_log_set_vprintf(silence_console_logging);
     station_uart_init();
+#endif
     station_node_state_init(&node_state);
     station_msg_id_seq_init(&station_msg_ids);
     cobs_stream_init(&station_rx_stream);
@@ -564,8 +566,10 @@ void reader_main(void)
 
     for (;;) {
         service_the_link();
+#ifndef READER_DIAG
         service_station_link();
         maybe_send_heartbeat();
+#endif
 
         int len = uart_read_bytes(READER_UART, chunk, sizeof(chunk),
                                   pdMS_TO_TICKS(READER_IDLE_MS));

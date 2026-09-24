@@ -5,4 +5,4 @@ idf_component_register(SRCS "main.c"
                        PRIV_REQUIRES esp_driver_gpio esp_driver_uart esp_driver_ledc
                                      esp_timer nvs_flash rfid_frame link_frame trigger_link
                                      cobs station_proto status_led button_debounce
-                                     pending_capture peer_liveness)
+                                     pending_capture peer_liveness trap_cycle)

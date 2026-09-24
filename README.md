@@ -5,8 +5,11 @@ ESP-IDF firmware for the two devices at a feeder. One repository, two binaries:
 - **reader** (device 1) — reads the RFID module over UART, writes every reading to an SD card in the
   format the analysis pipeline ingests, matches reads against a list of target tags, tells the
   release to fire, and talks to the field station.
-- **release** (device 2) — waits for its paired reader and moves the servo. No reader, no card, no
-  clock, no decisions.
+- **release** (device 2) — holds the arm/fire cycle: a person places the cord and presses its own
+  button to wind the servo and hold it against its mechanical stop, and it decides, on its own,
+  whether an incoming FIRE from the reader is a real release or has nothing to act on. No reader
+  antenna, no card, no clock, no station link, and no tag list — the reader still decides *when* to
+  ask for a release; this board only knows *whether it can*.
 
 They share the frame format, the configuration store and the radio layer, which is why they live
 together. They share no wire: everything between the two devices goes over ESP-NOW.

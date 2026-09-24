@@ -28,6 +28,7 @@
 /* Uplink message types, messages.md "Uplink, node to station". */
 #define STATION_MSG_HEARTBEAT 0x02
 #define STATION_MSG_CAPTURED  0x04
+#define STATION_MSG_FAULT     0x05
 
 /* Downlink message types, messages.md "Downlink, station to node". */
 #define STATION_MSG_ARM    0x81
@@ -38,9 +39,9 @@
 /* messages.md: "state: 0 idle, 1 armed, 2 fired, 3 fault" -- the same order
  * as the station's own TrapState (domain/traps.py), which is what makes a
  * byte this component writes land on the state the station's UI expects.
- * FAULT is declared for completeness (a byte this component must never
- * reject if it somehow saw one) but nothing in this slice ever produces it:
- * fault detection is a later piece. */
+ * FAULT was declared for completeness in P2, when nothing produced it yet;
+ * this fix is the later piece that comment promised -- see
+ * station_node_state_mark_fault() below. */
 #define STATION_STATE_IDLE  0
 #define STATION_STATE_ARMED 1
 #define STATION_STATE_FIRED 2
@@ -57,6 +58,25 @@
 #define STATION_HEARTBEAT_PAYLOAD_BYTES 16
 #define STATION_CAPTURED_PAYLOAD_BYTES  12
 #define STATION_ARM_PAYLOAD_BYTES       4
+
+/* messages.md's FAULT row lists four examples for this node's own faults
+ * ("reader silent, servo stalled, SD failure, clock unset") but, unlike
+ * every width this file pins, does not number them: the station's own
+ * decoder (domain/payloads.py::decode_fault) reads `code` as an opaque
+ * byte it stores and never interprets. This ordering is this firmware's
+ * own contract, in messages.md's own list order, until a later slice gives
+ * the station a reason to read `code` and cross-validates it the way
+ * HEARTBEAT/CAPTURED already are. RELEASE_UNREACHABLE is a fifth cause,
+ * named in docs/design.md's device-1 state diagram ("Armed --> Fault:
+ * reader silent · release unreachable") but absent from messages.md's own
+ * list; appended after the four so a future numbering that adopts
+ * messages.md's list unchanged only has to add a value, never renumber
+ * one already sent by a fielded node. */
+#define STATION_FAULT_READER_SILENT       0
+#define STATION_FAULT_SERVO_STALLED       1
+#define STATION_FAULT_SD_FAILURE          2
+#define STATION_FAULT_CLOCK_UNSET         3
+#define STATION_FAULT_RELEASE_UNREACHABLE 4
 
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
@@ -98,6 +118,33 @@ typedef struct {
 
 size_t station_encode_captured(const station_captured_t *cap, uint8_t *out, size_t out_cap);
 
+/* ---- Uplink: FAULT (0x05) -------------------------------------------------
+ * Field order, messages.md: code(1), detail(remainder of payload) -- the
+ * only variable-length uplink payload in this file. No separate length
+ * prefix is needed: the frame header's own payload_len already bounds the
+ * whole payload, the same reasoning the station's decode_fault comment
+ * gives for reading detail the same way.
+ *
+ * detail is honest extra context for a node's own log or a later export --
+ * as of this fix, the station's live page does not render it: ingest.py's
+ * `_apply_to_registry` calls `registry.fault(event.node_id, at=at)` with
+ * neither code nor detail, and `Registry.fault()` only ever sets
+ * `state = TrapState.FAULT` from the message *type*. Sending them anyway
+ * costs nothing, is what messages.md's frame actually carries, and is
+ * there the day something on the station side does read it. */
+typedef struct {
+    uint8_t        code;       /* STATION_FAULT_* */
+    const uint8_t *detail;     /* may be NULL only when detail_len is 0 */
+    uint8_t        detail_len;
+} station_fault_t;
+
+/* Encodes a FAULT payload into out. Returns 1 + fault->detail_len, or 0 if
+ * out_cap is too small or detail_len is nonzero with detail == NULL -- the
+ * same "0 means it does not fit" convention as every other encoder here,
+ * extended to cover the one way this particular struct can be internally
+ * inconsistent that a fixed-size payload never could. */
+size_t station_encode_fault(const station_fault_t *fault, uint8_t *out, size_t out_cap);
+
 /* ---- Downlink: ARM (0x81) / DISARM (0x82) --------------------------------
  * ARM's payload, messages.md: expires_epoch(4), little endian, "0 = until
  * disarmed". DISARM carries no payload at all ("--" in messages.md). */
@@ -118,22 +165,27 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out);
 bool station_decode_disarm(const uint8_t *payload, size_t len);
 
 /* ---- Node state: the minimum this node needs to answer correctly --------
- * Three states in this slice -- idle, armed, fired -- because nothing here
- * detects a fault yet. Transitions:
+ * Four states -- idle, armed, fired, fault -- matching docs/design.md
+ * section 3.6's device-1 diagram, where FIRED and FAULT sit at the same
+ * standing: both are reached from ARMED (or, for FAULT, from IDLE too),
+ * both refuse a remote ARM, and both are cleared only by
+ * station_node_state_reset(), the person-at-the-trap action. Transitions:
  *
  *   init            -> IDLE
  *   arm()   while IDLE or ARMED  -> ARMED   (idempotent)
- *   arm()   while FIRED          -> FIRED   (unchanged: a fired trap needs a
- *                                             physical reset, not a command;
- *                                             re-arming it remotely is
- *                                             exactly open question #3 in
- *                                             messages.md, unresolved there)
+ *   arm()   while FIRED or FAULT -> unchanged (both need a physical check,
+ *                                             not a command; FIRED answers
+ *                                             messages.md open question #3,
+ *                                             FAULT extends the same answer
+ *                                             to "the trap tried and could
+ *                                             not say whether it worked")
  *   disarm() while ARMED         -> IDLE
- *   disarm() while IDLE or FIRED -> unchanged (nothing to disarm)
+ *   disarm() while IDLE, FIRED or FAULT -> unchanged (nothing to disarm)
  *   mark_fired()                 -> FIRED, from any state
- *   reset() while FIRED          -> IDLE (see station_node_state_reset()
- *                                    below -- this is the answer to
- *                                    messages.md open question #3)
+ *   mark_fault()                 -> FAULT, from any state (see
+ *                                    station_node_state_mark_fault() below)
+ *   reset() while FIRED or FAULT -> IDLE (see station_node_state_reset()
+ *                                    below)
  *   reset() while IDLE or ARMED  -> unchanged
  *
  * is_armed() is what gates the fire path: apps/reader/main.c must not ask
@@ -147,19 +199,33 @@ void station_node_state_init(station_node_state_t *st);
 void station_node_state_arm(station_node_state_t *st);
 void station_node_state_disarm(station_node_state_t *st);
 void station_node_state_mark_fired(station_node_state_t *st);
+
+/* A capture attempt that cannot say whether it worked -- FIRE sent but no
+ * LINK_MSG_FIRED confirmed it within components/pending_capture's timeout,
+ * or the release answered with LINK_MSG_FIRE_FAILED outright. From any
+ * state, the same as mark_fired(): a fault is a fact the node is reporting
+ * about itself, not a transition that needs to check where it came from
+ * (docs/design.md section 3.6 shows FAULT reachable from both IDLE and
+ * ARMED, and this file does not special-case FIRED or an existing FAULT
+ * out of receiving another one -- a second fault report is still true). */
+void station_node_state_mark_fault(station_node_state_t *st);
+
 bool station_node_state_is_armed(const station_node_state_t *st);
 
 /* The physical reset: what a person does at the trap after removing the
- * animal, to bring a fired trap back into service. This is the one
- * transition out of FIRED, and it is deliberately not reachable any other
- * way -- arm() is a no-op while FIRED (see this file's header comment and
- * messages.md open question #3, now answered "yes, someone goes to the
- * trap physically"), so a fired trap can only ever leave that state
- * through this call, which apps/reader/main.c wires to a physical button,
- * never to a downlink message.
+ * animal, or after checking whatever a FAULT report meant on the ground,
+ * to bring the trap back into service. This is the one transition out of
+ * FIRED or FAULT, and it is deliberately not reachable any other way --
+ * arm() is a no-op in both (see this file's header comment and messages.md
+ * open question #3, now answered "yes, someone goes to the trap
+ * physically" -- extended by this fix to cover a fault the same way), so
+ * either state can only ever be left through this call, which
+ * apps/reader/main.c wires to a physical button, never to a downlink
+ * message. There is no downlink message that could: messages.md's
+ * downlink catalogue has nothing named "clear fault".
  *
  * Pressed while the trap is already IDLE: a no-op, the same "nothing to do"
- * answer disarm() gives while IDLE -- there is no fired state to clear.
+ * answer disarm() gives while IDLE -- there is nothing to clear.
  *
  * Pressed while the trap is ARMED: also a no-op, and this one is
  * deliberate rather than incidental. A button at the trap is physically
@@ -169,7 +235,7 @@ bool station_node_state_is_armed(const station_node_state_t *st);
  * press is a *worse* failure than the one this button exists to fix: it
  * defeats the trap without anyone deciding to. Only DISARM (or another
  * physical, deliberate act) may leave ARMED; reset() only ever answers
- * "is this trap FIRED", never "is this trap ARMED". */
+ * "is this trap FIRED or FAULT", never "is this trap ARMED". */
 void station_node_state_reset(station_node_state_t *st);
 
 /* ---- msg_id sequence -----------------------------------------------------

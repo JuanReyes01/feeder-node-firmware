@@ -61,6 +61,25 @@ size_t station_encode_captured(const station_captured_t *cap, uint8_t *out, size
     return (size_t)(p - out);
 }
 
+size_t station_encode_fault(const station_fault_t *fault, uint8_t *out, size_t out_cap)
+{
+    if (fault->detail_len != 0 && fault->detail == NULL) {
+        return 0; /* internally inconsistent: a length with nothing to read it from */
+    }
+    size_t total = (size_t)1 + fault->detail_len;
+    if (out_cap < total) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    *p++ = fault->code;
+    for (uint8_t i = 0; i < fault->detail_len; i++) {
+        *p++ = fault->detail[i];
+    }
+
+    return (size_t)(p - out);
+}
+
 bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
 {
     if (len != STATION_ARM_PAYLOAD_BYTES || payload == NULL || out == NULL) {
@@ -85,8 +104,14 @@ void station_node_state_init(station_node_state_t *st)
 
 void station_node_state_arm(station_node_state_t *st)
 {
-    /* A fired trap stays fired: see the header comment on this type. */
-    if (st->state != STATION_STATE_FIRED) {
+    /* A fired or faulted trap stays put: see the header comment on this
+     * type. Both need a person at the trap, not a remote command --
+     * re-arming blind over a fault nobody has physically checked is
+     * exactly how "a stalled servo nobody noticed" becomes "a trap that
+     * silently never fires again", the bug class this fix exists to
+     * close, not something arm() should be able to reintroduce from the
+     * other direction. */
+    if (st->state != STATION_STATE_FIRED && st->state != STATION_STATE_FAULT) {
         st->state = STATION_STATE_ARMED;
     }
 }
@@ -103,11 +128,16 @@ void station_node_state_mark_fired(station_node_state_t *st)
     st->state = STATION_STATE_FIRED;
 }
 
+void station_node_state_mark_fault(station_node_state_t *st)
+{
+    st->state = STATION_STATE_FAULT;
+}
+
 void station_node_state_reset(station_node_state_t *st)
 {
-    /* Only FIRED ever clears here: see the header comment for why ARMED
-     * must not. */
-    if (st->state == STATION_STATE_FIRED) {
+    /* Only FIRED or FAULT ever clear here: see the header comment for why
+     * ARMED must not. */
+    if (st->state == STATION_STATE_FIRED || st->state == STATION_STATE_FAULT) {
         st->state = STATION_STATE_IDLE;
     }
 }

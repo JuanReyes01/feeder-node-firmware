@@ -193,6 +193,73 @@ static void test_disarm_rejects_a_payload_that_should_not_exist(void)
     TEST_ASSERT_FALSE(station_decode_disarm(stray, sizeof(stray)));
 }
 
+/* ---- FAULT: no cross-implementation vector -------------------------------
+ * Unlike HEARTBEAT/CAPTURED/ARM, the station's own decoder
+ * (domain/payloads.py::decode_fault) never interprets `code` -- it is an
+ * opaque byte the station stores and does not validate -- so there is no
+ * station-side encoder or decoder output to pin a vector against the way
+ * HB_A/CAP_A/ARM_A are. These vectors are instead hand-derived straight
+ * from messages.md's own field order (code(1), detail(remainder)), the
+ * same reasoning DISARM's empty-payload test already relies on for a
+ * message with no station-side vector to check against either. */
+
+/* Kill: a mutation that stops copying the detail loop (writes only the code
+ * byte) makes both TEST_ASSERT_EQUAL_size_t (1 instead of 8) and the array
+ * comparison fail -- confirmed live against station_proto.c. */
+static void test_fault_encodes_code_then_detail_in_order(void)
+{
+    const uint8_t detail[] = {'t', 'i', 'm', 'e', 'o', 'u', 't'};
+    const station_fault_t fault = {
+        .code = STATION_FAULT_SERVO_STALLED,
+        .detail = detail,
+        .detail_len = (uint8_t)sizeof(detail),
+    };
+    size_t len = station_encode_fault(&fault, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(1 + sizeof(detail), len);
+    TEST_ASSERT_EQUAL_UINT8(STATION_FAULT_SERVO_STALLED, out[0]);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(detail, out + 1, sizeof(detail));
+}
+
+/* Kill: a mutation that pads an empty detail with a spurious trailing zero
+ * byte makes the length assertion fail (2 instead of 1) -- confirmed live. */
+static void test_fault_encodes_with_no_detail_at_all(void)
+{
+    /* messages.md: "detail (the remainder of the payload)" -- nothing
+     * requires that remainder to be non-empty. A FAULT that is just a code
+     * is still a well-formed frame. */
+    const station_fault_t fault = {
+        .code = STATION_FAULT_RELEASE_UNREACHABLE, .detail = NULL, .detail_len = 0,
+    };
+    size_t len = station_encode_fault(&fault, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(1, len);
+    TEST_ASSERT_EQUAL_UINT8(STATION_FAULT_RELEASE_UNREACHABLE, out[0]);
+}
+
+/* Kill: removing the out_cap check makes this return 3 instead of 0 --
+ * confirmed live (the mutant writes one byte past `tiny`, on the stack;
+ * exercised deliberately during this fix's own mutation pass and reverted
+ * immediately, never left in a commit). */
+static void test_fault_refuses_a_buffer_that_does_not_fit(void)
+{
+    const uint8_t detail[] = {0x01, 0x02};
+    const station_fault_t fault = {
+        .code = STATION_FAULT_SERVO_STALLED, .detail = detail, .detail_len = sizeof(detail),
+    };
+    uint8_t tiny[2]; /* needs 3: 1 code byte + 2 detail bytes */
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_fault(&fault, tiny, sizeof(tiny)));
+}
+
+/* Kill: removing the NULL-detail guard makes the encoder dereference NULL
+ * for the detail bytes -- confirmed live as a clean SIGSEGV, an
+ * unambiguous kill even though it is not a Unity assertion message. */
+static void test_fault_refuses_a_nonzero_detail_length_with_no_detail_pointer(void)
+{
+    const station_fault_t fault = {
+        .code = STATION_FAULT_SERVO_STALLED, .detail = NULL, .detail_len = 3,
+    };
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_fault(&fault, out, sizeof(out)));
+}
+
 /* ---- Node state: idle / armed / fired, and the fire gate ---------------- */
 
 static void test_node_state_starts_idle_and_not_armed(void)
@@ -311,6 +378,83 @@ static void test_reset_while_armed_does_not_disarm_the_trap(void)
     TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
 }
 
+/* ---- FAULT: the node-state side, mirroring FIRED's own escape hatch ------
+ * design.md's device-1 state diagram (docs/design.md section 3.6) puts
+ * `Fault` at the same standing as `Fired`: reached from ARMED or IDLE,
+ * cleared only by a person ("Fault --> Idle: cleared"), and -- unlike a
+ * plain DISARM -- not something a remote command talks a trap out of
+ * either. These tests pin that FAULT behaves exactly like FIRED already
+ * does in this file, for the same reason. */
+
+/* Kill: a mark_fault() that forgets to write st->state at all makes this
+ * fail (0 instead of 3) -- confirmed live; the same mutant also kills
+ * test_mark_fault_reaches_fault_from_armed and every FAULT test below it,
+ * since they all depend on mark_fault() actually doing something. */
+static void test_mark_fault_reaches_fault_from_idle(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_mark_fault(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FAULT, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_mark_fault_reaches_fault_from_armed(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fault(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FAULT, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+/* Kill: dropping arm()'s FAULT exclusion (leaving only the FIRED one) makes
+ * this fail (1 instead of 3) -- confirmed live. */
+static void test_a_faulted_trap_cannot_be_re_armed_remotely(void)
+{
+    /* Same reasoning as test_a_fired_trap_cannot_be_re_armed_remotely:
+     * arming blind over an unchecked mechanical fault is how a stalled
+     * servo nobody looked at becomes a trap that silently never fires
+     * again -- exactly the failure class this whole fix exists to close. */
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fault(&st);
+
+    station_node_state_arm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FAULT, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+/* Kill: widening disarm()'s guard to "anything not already IDLE" (instead
+ * of "only ARMED") makes this fail (0 instead of 3) -- confirmed live, and
+ * the same mutant also kills the existing
+ * test_disarm_does_not_touch_a_fired_trap above. */
+static void test_disarm_does_not_touch_a_faulted_trap(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fault(&st);
+
+    station_node_state_disarm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FAULT, st.state);
+}
+
+/* Kill: dropping reset()'s FAULT clause (leaving only FIRED) makes this
+ * fail (3 instead of 0) -- confirmed live. */
+static void test_reset_returns_a_faulted_trap_to_idle(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fault(&st);
+
+    station_node_state_reset(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+}
+
 /* ---- msg_id sequence ----------------------------------------------------- */
 
 static void test_msg_id_sequence_starts_at_one_and_increments(void)
@@ -340,6 +484,10 @@ int main(void)
     RUN_TEST(test_heartbeat_refuses_a_buffer_that_does_not_fit);
     RUN_TEST(test_captured_matches_the_stations_decoder_field_by_field);
     RUN_TEST(test_captured_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_fault_encodes_code_then_detail_in_order);
+    RUN_TEST(test_fault_encodes_with_no_detail_at_all);
+    RUN_TEST(test_fault_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_fault_refuses_a_nonzero_detail_length_with_no_detail_pointer);
     RUN_TEST(test_arm_decodes_expires_zero_as_until_disarmed);
     RUN_TEST(test_arm_decodes_a_real_expiry_matching_the_stations_own_encoder);
     RUN_TEST(test_arm_rejects_a_payload_that_is_not_exactly_four_bytes);
@@ -355,6 +503,11 @@ int main(void)
     RUN_TEST(test_reset_returns_a_fired_trap_to_idle);
     RUN_TEST(test_reset_while_idle_is_a_harmless_no_op);
     RUN_TEST(test_reset_while_armed_does_not_disarm_the_trap);
+    RUN_TEST(test_mark_fault_reaches_fault_from_idle);
+    RUN_TEST(test_mark_fault_reaches_fault_from_armed);
+    RUN_TEST(test_a_faulted_trap_cannot_be_re_armed_remotely);
+    RUN_TEST(test_disarm_does_not_touch_a_faulted_trap);
+    RUN_TEST(test_reset_returns_a_faulted_trap_to_idle);
     RUN_TEST(test_msg_id_sequence_starts_at_one_and_increments);
     RUN_TEST(test_msg_id_sequence_wraps_like_any_uint16);
     return UNITY_END();

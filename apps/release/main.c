@@ -211,7 +211,12 @@ static bool arm_button_raw_pressed(void)
  * "searching for a peer" blink would be exactly the kind of dishonest
  * display this project's own S4 discipline forbids. Only IDLE -- nothing
  * physically interesting to report -- falls back to showing link health
- * instead. */
+ * instead: dark if a reader is in contact (STATUS_LED_OFF), the same fast
+ * blink as an unarmed sweep would use if not (STATUS_LED_UNPAIRED).
+ *
+ * This board is the one that gets to keep STATUS_LED_ARMED meaning "armed,
+ * period" -- see status_led.h's own doc comment on that enumerator for why
+ * the reader's LED no longer tries to agree, and what that costs. */
 static void update_status_led(void)
 {
     status_led_mode_t mode;
@@ -227,7 +232,11 @@ static void update_status_led(void)
         break;
     case TRAP_CYCLE_IDLE:
     default:
-        mode = paired ? STATUS_LED_IDLE : STATUS_LED_UNPAIRED;
+        /* STATUS_LED_OFF, not STATUS_LED_IDLE: a connected, idle trap is
+         * dark, not pulsing -- see status_led.h's own doc comment on
+         * STATUS_LED_OFF for why blinking at rest reads as "something is
+         * happening" to whoever is standing at the trap, which it is not. */
+        mode = paired ? STATUS_LED_OFF : STATUS_LED_UNPAIRED;
         break;
     }
 

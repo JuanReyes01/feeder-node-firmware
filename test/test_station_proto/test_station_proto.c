@@ -247,11 +247,10 @@ static void test_mark_fired_leaves_the_trap_not_armed(void)
 
 static void test_a_fired_trap_cannot_be_re_armed_remotely(void)
 {
-    /* messages.md open question #3 is unresolved: this slice's answer is
-     * "no", because nothing here models a remote reset. A command to arm
-     * a fired trap must not make it fireable again without a physical
-     * reset -- that is the mechanical act of resetting the release, not a
-     * protocol message. */
+    /* messages.md open question #3 is now answered: a fired trap always
+     * needs a person at the trap, never a command. station_node_state_reset()
+     * below is that person's action; a command to arm a fired trap must
+     * still never make it fireable again on its own. */
     station_node_state_t st;
     station_node_state_init(&st);
     station_node_state_arm(&st);
@@ -271,6 +270,45 @@ static void test_disarm_does_not_touch_a_fired_trap(void)
 
     station_node_state_disarm(&st);
     TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+}
+
+/* ---- Physical reset: the person-at-the-trap action, FIRED -> IDLE only -- */
+
+static void test_reset_returns_a_fired_trap_to_idle(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fired(&st);
+
+    station_node_state_reset(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_reset_while_idle_is_a_harmless_no_op(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    station_node_state_reset(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+}
+
+/* The safety-critical case: a button pressed by accident (someone leaning
+ * on it, a false trigger while servicing the trap) while the trap is
+ * legitimately ARMED must never disarm it. Silently disarming a live trap
+ * because of a stray press is a worse bug than the one this button fixes --
+ * see station_node_state_reset()'s doc comment for the full reasoning. */
+static void test_reset_while_armed_does_not_disarm_the_trap(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+
+    station_node_state_reset(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
 }
 
 /* ---- msg_id sequence ----------------------------------------------------- */
@@ -314,6 +352,9 @@ int main(void)
     RUN_TEST(test_mark_fired_leaves_the_trap_not_armed);
     RUN_TEST(test_a_fired_trap_cannot_be_re_armed_remotely);
     RUN_TEST(test_disarm_does_not_touch_a_fired_trap);
+    RUN_TEST(test_reset_returns_a_fired_trap_to_idle);
+    RUN_TEST(test_reset_while_idle_is_a_harmless_no_op);
+    RUN_TEST(test_reset_while_armed_does_not_disarm_the_trap);
     RUN_TEST(test_msg_id_sequence_starts_at_one_and_increments);
     RUN_TEST(test_msg_id_sequence_wraps_like_any_uint16);
     return UNITY_END();

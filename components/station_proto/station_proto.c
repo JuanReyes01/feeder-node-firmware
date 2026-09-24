@@ -103,6 +103,15 @@ void station_node_state_mark_fired(station_node_state_t *st)
     st->state = STATION_STATE_FIRED;
 }
 
+void station_node_state_reset(station_node_state_t *st)
+{
+    /* Only FIRED ever clears here: see the header comment for why ARMED
+     * must not. */
+    if (st->state == STATION_STATE_FIRED) {
+        st->state = STATION_STATE_IDLE;
+    }
+}
+
 bool station_node_state_is_armed(const station_node_state_t *st)
 {
     return st->state == STATION_STATE_ARMED;

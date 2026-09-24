@@ -134,16 +134,57 @@ static void test_idle_pulse_is_visible_in_every_possible_one_second_window(void)
     }
 }
 
-/* ---- Cross-mode: the three must never agree at the same instant ---------- */
+/* ---- FIRED: two quick pulses, then a pause ------------------------------
+ * Period 1000 ms (same as IDLE), on for the first 100 ms, off for 100 ms,
+ * on for another 100 ms, then off for the remaining 700 ms -- a double
+ * "blip" a person reads as "something needs attention", unlike IDLE's
+ * single, calmer pulse. */
 
-static void test_the_three_modes_never_look_the_same_across_a_full_period(void)
+static void test_fired_pulses_twice_at_the_start_of_its_period(void)
 {
-    /* Over one full IDLE period (the longest of the three, so it also covers
-     * four full UNPAIRED periods), UNPAIRED and IDLE must each show both an
-     * on and an off sample -- if either collapsed to constant, it could
-     * alias with ARMED's constant-on. */
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 0));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 99));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 100));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 199));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 200));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 299));
+}
+
+static void test_fired_is_off_for_the_rest_of_its_period(void)
+{
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 300));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 700));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 999));
+}
+
+static void test_fired_repeats_every_second(void)
+{
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 1000));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 1099));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_FIRED, 1100));
+}
+
+/* Four edges a second -- deliberately between IDLE's 2 and UNPAIRED's 8, not
+ * equal to either. This is the test that kills a mutant that collapses the
+ * second pulse into the first (making FIRED look exactly like IDLE, 2
+ * transitions) or that leaves the gap out entirely (making it look like a
+ * single 200 ms pulse, still 2 transitions either way). */
+static void test_fired_toggles_four_times_a_second(void)
+{
+    TEST_ASSERT_EQUAL_INT(4, transitions_in_one_second(STATUS_LED_FIRED));
+}
+
+/* ---- Cross-mode: no two modes must ever look the same at the same instant */
+
+static void test_the_four_modes_never_look_the_same_across_a_full_period(void)
+{
+    /* Over one full IDLE/FIRED period (the longest of the four, so it also
+     * covers four full UNPAIRED periods), UNPAIRED, IDLE and FIRED must
+     * each show both an on and an off sample -- if any collapsed to
+     * constant, it could alias with ARMED's constant-on. */
     bool unpaired_on = false, unpaired_off = false;
     bool idle_on = false, idle_off = false;
+    bool fired_on = false, fired_off = false;
 
     for (uint32_t ms = 0; ms < STATUS_LED_IDLE_PERIOD_MS; ms++) {
         if (status_led_is_on(STATUS_LED_UNPAIRED, ms)) {
@@ -156,12 +197,38 @@ static void test_the_three_modes_never_look_the_same_across_a_full_period(void)
         } else {
             idle_off = true;
         }
+        if (status_led_is_on(STATUS_LED_FIRED, ms)) {
+            fired_on = true;
+        } else {
+            fired_off = true;
+        }
     }
 
     TEST_ASSERT_TRUE(unpaired_on);
     TEST_ASSERT_TRUE(unpaired_off);
     TEST_ASSERT_TRUE(idle_on);
     TEST_ASSERT_TRUE(idle_off);
+    TEST_ASSERT_TRUE(fired_on);
+    TEST_ASSERT_TRUE(fired_off);
+}
+
+/* FIRED and IDLE share a period and both start each cycle lit, so their
+ * distinctness is not covered by the on/off scan above (which cannot see
+ * *when within the second* each is lit, only *whether*). This is the test
+ * that kills a mutant that makes FIRED's second pulse silently equal to
+ * IDLE's single pulse in total on-time but shaped differently in time --
+ * asserting the transition count (this test) alongside the exact instants
+ * (test_fired_pulses_twice_at_the_start_of_its_period) is what pins the
+ * shape, not just the duty cycle. */
+static void test_fired_and_idle_disagree_partway_through_their_shared_period(void)
+{
+    /* At 150 ms, IDLE has long since finished its single 100 ms pulse
+     * (off), while FIRED is inside the gap between its two pulses (also
+     * off) -- so this instant does not distinguish them. At 250 ms, FIRED
+     * is inside its second pulse (on) while IDLE is still off: this is the
+     * instant that proves the two are not the same pattern in disguise. */
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_IDLE, 250));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_FIRED, 250));
 }
 
 /* ---- Defensive default -----------------------------------------------
@@ -189,7 +256,12 @@ int main(void)
     RUN_TEST(test_idle_repeats_every_second);
     RUN_TEST(test_idle_toggles_twice_a_second);
     RUN_TEST(test_idle_pulse_is_visible_in_every_possible_one_second_window);
-    RUN_TEST(test_the_three_modes_never_look_the_same_across_a_full_period);
+    RUN_TEST(test_fired_pulses_twice_at_the_start_of_its_period);
+    RUN_TEST(test_fired_is_off_for_the_rest_of_its_period);
+    RUN_TEST(test_fired_repeats_every_second);
+    RUN_TEST(test_fired_toggles_four_times_a_second);
+    RUN_TEST(test_the_four_modes_never_look_the_same_across_a_full_period);
+    RUN_TEST(test_fired_and_idle_disagree_partway_through_their_shared_period);
     RUN_TEST(test_an_unrecognized_mode_reads_as_off);
     return UNITY_END();
 }

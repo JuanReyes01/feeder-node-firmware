@@ -131,6 +131,10 @@ bool station_decode_disarm(const uint8_t *payload, size_t len);
  *   disarm() while ARMED         -> IDLE
  *   disarm() while IDLE or FIRED -> unchanged (nothing to disarm)
  *   mark_fired()                 -> FIRED, from any state
+ *   reset() while FIRED          -> IDLE (see station_node_state_reset()
+ *                                    below -- this is the answer to
+ *                                    messages.md open question #3)
+ *   reset() while IDLE or ARMED  -> unchanged
  *
  * is_armed() is what gates the fire path: apps/reader/main.c must not ask
  * the release to fire, and must not send CAPTURED, unless this returns
@@ -144,6 +148,29 @@ void station_node_state_arm(station_node_state_t *st);
 void station_node_state_disarm(station_node_state_t *st);
 void station_node_state_mark_fired(station_node_state_t *st);
 bool station_node_state_is_armed(const station_node_state_t *st);
+
+/* The physical reset: what a person does at the trap after removing the
+ * animal, to bring a fired trap back into service. This is the one
+ * transition out of FIRED, and it is deliberately not reachable any other
+ * way -- arm() is a no-op while FIRED (see this file's header comment and
+ * messages.md open question #3, now answered "yes, someone goes to the
+ * trap physically"), so a fired trap can only ever leave that state
+ * through this call, which apps/reader/main.c wires to a physical button,
+ * never to a downlink message.
+ *
+ * Pressed while the trap is already IDLE: a no-op, the same "nothing to do"
+ * answer disarm() gives while IDLE -- there is no fired state to clear.
+ *
+ * Pressed while the trap is ARMED: also a no-op, and this one is
+ * deliberate rather than incidental. A button at the trap is physically
+ * reachable while servicing it for reasons that have nothing to do with a
+ * capture -- checking the mechanism, clearing brush, anything that could
+ * bump it -- and an ARMED trap silently going back to IDLE from a stray
+ * press is a *worse* failure than the one this button exists to fix: it
+ * defeats the trap without anyone deciding to. Only DISARM (or another
+ * physical, deliberate act) may leave ARMED; reset() only ever answers
+ * "is this trap FIRED", never "is this trap ARMED". */
+void station_node_state_reset(station_node_state_t *st);
 
 /* ---- msg_id sequence -----------------------------------------------------
  * messages.md: "msg_id increments per sender, never reused" and "the station

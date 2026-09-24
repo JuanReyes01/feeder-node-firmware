@@ -33,6 +33,16 @@ typedef enum {
     /* Paired and armed (reader only -- the release has no armed state):
      * solid on. */
     STATUS_LED_ARMED,
+    /* Fired and waiting for the physical reset (reader only): two quick
+     * pulses, then a pause, repeating once a second. A fired trap is not
+     * "idle, ready to arm" -- it needs a person -- and rendering it as
+     * plain IDLE (this firmware's behaviour before this mode existed) hid
+     * exactly that difference from whoever glanced at it. The double pulse
+     * reads as a "look at me" attention pattern, distinct from IDLE's
+     * single, calmer blip -- see status_led.c for the exact numbers and
+     * the transition count that proves the two cannot be confused inside
+     * one second of watching. */
+    STATUS_LED_FIRED,
 } status_led_mode_t;
 
 /* UNPAIRED: 4 Hz, 50% duty. Fast enough that even a fraction of a second of
@@ -48,6 +58,17 @@ typedef enum {
  * sketched as. */
 #define STATUS_LED_IDLE_PERIOD_MS 1000u
 #define STATUS_LED_IDLE_ON_MS     100u
+
+/* FIRED: two 100 ms pulses separated by a 100 ms gap, then off for the rest
+ * of a 1000 ms period -- 4 transitions a second, deliberately between
+ * IDLE's 2 and UNPAIRED's 8 rather than reusing either, so a mis-timed
+ * glance cannot land on a count that also belongs to another mode. Same
+ * period as IDLE on purpose: this is the mode most likely to be watched
+ * back-to-back with IDLE (a trap goes IDLE -> ARMED -> FIRED), and sharing
+ * a period makes "two blips instead of one" the only thing that changes. */
+#define STATUS_LED_FIRED_PERIOD_MS 1000u
+#define STATUS_LED_FIRED_PULSE_MS  100u
+#define STATUS_LED_FIRED_GAP_MS    100u
 
 /* Decides whether the LED is lit at now_ms, a caller-supplied monotonic
  * milliseconds reading (e.g. esp_timer_get_time() / 1000). No state is kept

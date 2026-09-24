@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "button_debounce.h"
 #include "cobs.h"
 #include "link_frame.h"
 #include "rfid_frame.h"
@@ -63,6 +64,7 @@ static const uint8_t TARGET_TAG[RFID_TAG_BYTES] = {0x03, 0x84, 0x19, 0x9C, 0x87,
 static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
+static button_debounce_t reset_button;
 static uint16_t reads_today = 0;
 static int64_t last_heartbeat_us = 0;
 
@@ -401,6 +403,40 @@ static void service_station_link(void)
 #define STATUS_LED_GPIO    2
 #endif
 
+/* The physical reset button: what a person presses at the trap, after
+ * removing the animal, to bring a fired trap back to IDLE (see
+ * station_node_state_reset()'s doc comment in components/station_proto).
+ *
+ * GPIO33 checked free on the reader board before use: wiring.md's device 1
+ * (reader) pinout uses GPIO27/14 (module TXD), GPIO4 (module LED), GPIO25
+ * (module power), GPIO2 (status LED) and UART0's own pins (the station
+ * link) -- GPIO33 appears nowhere in that table. It IS listed under
+ * device 2 (release)'s pinout, as that board's bench "trigger button", but
+ * device 1 and device 2 are separate ESP32s that "share no wire at all"
+ * (wiring.md's own words) -- a pin number used on the other physical board
+ * does not collide with this one.
+ *
+ * GPIO32/33 double as the ESP32's optional external 32.768 kHz RTC
+ * crystal input on boards that have one fitted. Not a risk here: every
+ * sdkconfig this firmware ships (sdkconfig.reader and siblings) has
+ * CONFIG_RTC_CLK_SRC_INT_RC=y and CONFIG_RTC_CLK_SRC_EXT_CRYS unset, so
+ * the RTC slow clock never looks at these pins, and wiring.md's assumed
+ * board -- a generic ESP32 DevKit v1 (WROOM-32) -- does not populate that
+ * optional crystal in the first place. Overridable from the build the same
+ * way READER_RX_GPIO and STATUS_LED_GPIO are. */
+#ifndef RESET_BUTTON_GPIO
+#define RESET_BUTTON_GPIO  33
+#endif
+
+/* Assumed wiring: the button sits between GPIO33 and GND, with the ESP32's
+ * internal pull-up enabled, so the pin reads LOW while pressed -- the
+ * common wiring that needs no external resistor. Overridable so a build
+ * that wires the button to 3.3V through a pull-down instead (active HIGH)
+ * can flip this without editing the file. */
+#ifndef RESET_BUTTON_ACTIVE_LOW
+#define RESET_BUTTON_ACTIVE_LOW 1
+#endif
+
 /* A 12-byte frame takes about 7 ms at 19200 8E1, so a read that comes back
  * empty after this long is real silence on the line, not a gap inside a frame.
  * Modbus RTU delimits frames exactly that way. */
@@ -593,18 +629,65 @@ static void status_led_gpio_init(void)
     ESP_ERROR_CHECK(gpio_set_level(STATUS_LED_GPIO, 0));
 }
 
+static void reset_button_gpio_init(void)
+{
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << RESET_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+#if RESET_BUTTON_ACTIVE_LOW
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+#else
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+#endif
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io));
+}
+
+/* Resolves the raw pin level to "pressed", the one thing
+ * button_debounce_update() needs and the one thing it deliberately does not
+ * know how to do itself (see button_debounce.h's header comment): reading
+ * the wiring's active level is this app's job, not the component's. */
+static bool reset_button_raw_pressed(void)
+{
+    int level = gpio_get_level(RESET_BUTTON_GPIO);
+#if RESET_BUTTON_ACTIVE_LOW
+    return level == 0;
+#else
+    return level != 0;
+#endif
+}
+
+/* One debounce update, once per loop pass -- same shape as update_status_led()
+ * below. A debounced press resets a FIRED trap to IDLE; station_node_state_reset()
+ * is the no-op-unless-FIRED guard, so calling it unconditionally here (rather
+ * than checking the state first) cannot disarm an ARMED trap even from a
+ * spurious or mistimed press. */
+static void service_reset_button(void)
+{
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if (button_debounce_update(&reset_button, reset_button_raw_pressed(), now_ms)) {
+        station_node_state_reset(&node_state);
+        ESP_LOGI(TAG, "reset button pressed: trap back to IDLE");
+    }
+}
+
 /* One decision, one write, once per loop pass -- no task, no timer. The mode
- * is derived fresh from `paired` and the node's own armed state every call,
- * rather than cached and updated on transition, because those two booleans
- * already are the state; recomputing from them can never drift out of sync
- * with what the rest of this file believes, which a separately-tracked
- * "current mode" variable could. status_led_is_on() (components/status_led)
- * does the actual blink-pattern arithmetic; this is only the GPIO write. */
+ * is derived fresh from `paired` and the node's own state every call, rather
+ * than cached and updated on transition, because those already are the
+ * state; recomputing from them can never drift out of sync with what the
+ * rest of this file believes, which a separately-tracked "current mode"
+ * variable could. status_led_is_on() (components/status_led) does the
+ * actual blink-pattern arithmetic; this is only the GPIO write. */
 static void update_status_led(void)
 {
     status_led_mode_t mode;
     if (!paired) {
         mode = STATUS_LED_UNPAIRED;
+    } else if (node_state.state == STATION_STATE_FIRED) {
+        mode = STATUS_LED_FIRED;
     } else if (station_node_state_is_armed(&node_state)) {
         mode = STATUS_LED_ARMED;
     } else {
@@ -711,6 +794,7 @@ void reader_main(void)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
+    button_debounce_init(&reset_button);
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
      * station link nothing can send ARM -- so without this the servo can never
@@ -739,6 +823,7 @@ void reader_main(void)
     probe_rx_line();
     watch_reader_led();
     status_led_gpio_init();
+    reset_button_gpio_init();
     reader_uart_init();
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
@@ -755,6 +840,7 @@ void reader_main(void)
 
     for (;;) {
         update_status_led();
+        service_reset_button();
         service_the_link();
         maybe_ping_for_release();
 #ifndef READER_DIAG

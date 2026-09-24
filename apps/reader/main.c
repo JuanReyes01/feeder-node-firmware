@@ -951,35 +951,37 @@ static void service_reset_button(void)
 }
 
 /* One decision, one write, once per loop pass -- no task, no timer. The mode
- * is derived fresh from `paired` and the node's own state every call, rather
- * than cached and updated on transition, because those already are the
- * state; recomputing from them can never drift out of sync with what the
- * rest of this file believes, which a separately-tracked "current mode"
- * variable could. status_led_is_on() (components/status_led) does the
- * actual blink-pattern arithmetic; this is only the GPIO write. */
+ * is derived fresh from `paired` every call, rather than cached and updated
+ * on transition, because `paired` already is the state; recomputing from it
+ * can never drift out of sync with what the rest of this file believes,
+ * which a separately-tracked "current mode" variable could.
+ * status_led_is_on() (components/status_led) does the actual blink-pattern
+ * arithmetic; this is only the GPIO write.
+ *
+ * This board's LED used to also mirror node_state (ARMED/FIRED, with FAULT
+ * falling back to plain IDLE) -- three readings squeezed out of a board that
+ * has no armed state of its own and was only ever reporting somebody else's.
+ * That mirroring is exactly what made "solid" ambiguous across the two
+ * boards (see status_led.h's own doc comment on STATUS_LED_ARMED for the
+ * full argument): a person glancing at this LED could not tell, without
+ * already knowing this board, whether solid meant "the reader thinks the
+ * trap is armed" or "the release itself is armed" -- the same physical
+ * light standing in for a fact only the release can actually vouch for.
+ *
+ * This LED now reports exactly one fact this board can vouch for on its
+ * own: whether its paired release is answering. Everything the old mirror
+ * used to show -- armed, fired, fault -- is either visible on the release's
+ * own LED (which owns those facts and sits at the same trap) or on the
+ * station page (this fix's own HEARTBEAT/CAPTURED/FAULT uplink). The two
+ * boards are read together, at the same trap, so a solid reader LED next to
+ * a solid release LED reads as one composite answer -- "the link is up, and
+ * the net is armed" -- rather than as one ambiguous universal fact. */
 static void update_status_led(void)
 {
-    status_led_mode_t mode;
-    if (!paired) {
-        /* Honest now, not just once: `paired` is cleared by
-         * check_release_liveness() the moment the release stops answering,
-         * not only ever set -- see peer_liveness.h and this fix's report. */
-        mode = STATUS_LED_UNPAIRED;
-    } else if (node_state.state == STATION_STATE_FIRED) {
-        mode = STATUS_LED_FIRED;
-    } else if (station_node_state_is_armed(&node_state)) {
-        mode = STATUS_LED_ARMED;
-    } else {
-        /* STATION_STATE_FAULT falls here too, reading as plain IDLE on this
-         * LED: components/status_led has no distinct FAULT pattern, and
-         * adding one -- its own enum value, its own timing, its own host
-         * tests, matching this component's existing care -- is a real,
-         * separate piece of work this fix's scope does not cover. A person
-         * at the trap still learns about a fault from the station page
-         * (this fix's FAULT uplink) or, for RELEASE_UNREACHABLE
-         * specifically, from watching this same LED read UNPAIRED. */
-        mode = STATUS_LED_IDLE;
-    }
+    /* Honest now, not just once: `paired` is cleared by
+     * check_release_liveness() the moment the release stops answering, not
+     * only ever set -- see peer_liveness.h and this fix's report. */
+    status_led_mode_t mode = paired ? STATUS_LED_CONNECTED : STATUS_LED_UNPAIRED;
 
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);

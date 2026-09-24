@@ -30,8 +30,17 @@ typedef enum {
     /* Paired but not armed: a brief pulse once a second, so "alive and
      * idle" is not mistaken for "off" or "dead" at a glance. */
     STATUS_LED_IDLE,
-    /* Paired and armed (reader only -- the release has no armed state):
-     * solid on. */
+    /* Winding towards the mechanical stop (release only -- see
+     * components/trap_cycle): an even blink, gentler than UNPAIRED's fast
+     * search pattern but unmistakably not IDLE's occasional blip or
+     * ARMED's solid light. Ported from the two-button bench prototype's
+     * own arming blink (git show 331749b:src/main.c). */
+    STATUS_LED_ARMING,
+    /* Armed and holding against the mechanical end: solid on. Once meant
+     * "the reader thinks it commanded ARMED"; now it is only ever lit by
+     * the board that actually holds the servo there (see
+     * components/trap_cycle), so solid-on finally means the same physical
+     * fact everywhere it appears. */
     STATUS_LED_ARMED,
     /* Fired and waiting for the physical reset (reader only): two quick
      * pulses, then a pause, repeating once a second. A fired trap is not
@@ -58,6 +67,14 @@ typedef enum {
  * sketched as. */
 #define STATUS_LED_IDLE_PERIOD_MS 1000u
 #define STATUS_LED_IDLE_ON_MS     100u
+
+/* ARMING: even 50% duty blink, period 200 ms -- the release board's own
+ * cadence, ported unchanged from the two-button prototype: LED_BLINK_TICKS
+ * (5) * TICK_MS (20 ms) = 100 ms per half-cycle. 10 transitions a second,
+ * deliberately not equal to UNPAIRED's 8 or FIRED's 4 -- see status_led.c
+ * for the exact numbers this trades off. */
+#define STATUS_LED_ARMING_PERIOD_MS 200u
+#define STATUS_LED_ARMING_ON_MS     100u
 
 /* FIRED: two 100 ms pulses separated by a 100 ms gap, then off for the rest
  * of a 1000 ms period -- 4 transitions a second, deliberately between

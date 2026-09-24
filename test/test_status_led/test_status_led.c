@@ -134,6 +134,41 @@ static void test_idle_pulse_is_visible_in_every_possible_one_second_window(void)
     }
 }
 
+/* ---- ARMING: even blink while winding towards the wall --------------------
+ * Period 200 ms, 50% duty -- the release board's own blink cadence, ported
+ * unchanged from the two-button bench prototype (git show
+ * 331749b:src/main.c): LED_BLINK_TICKS * TICK_MS = 5 * 20 ms = 100 ms per
+ * half-cycle. Ten edges a second, distinct from every other mode's
+ * transition count (0, 2, 4, 8), so a person watching the release board
+ * cannot mistake "still winding" for "still searching" (UNPAIRED) or "needs
+ * attention" (FIRED). */
+
+static void test_arming_is_on_at_the_start_of_its_period(void)
+{
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_ARMING, 0));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_ARMING, 99));
+}
+
+static void test_arming_is_off_in_the_second_half_of_its_period(void)
+{
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_ARMING, 100));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_ARMING, 199));
+}
+
+static void test_arming_repeats_every_200ms(void)
+{
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_ARMING, 200));
+    TEST_ASSERT_TRUE(status_led_is_on(STATUS_LED_ARMING, 299));
+    TEST_ASSERT_FALSE(status_led_is_on(STATUS_LED_ARMING, 300));
+}
+
+/* Ten edges a second -- this is the test that kills a mutant that quietly
+ * makes ARMING alias UNPAIRED's own period constant, or freezes it solid. */
+static void test_arming_toggles_ten_times_a_second(void)
+{
+    TEST_ASSERT_EQUAL_INT(10, transitions_in_one_second(STATUS_LED_ARMING));
+}
+
 /* ---- FIRED: two quick pulses, then a pause ------------------------------
  * Period 1000 ms (same as IDLE), on for the first 100 ms, off for 100 ms,
  * on for another 100 ms, then off for the remaining 700 ms -- a double
@@ -176,14 +211,16 @@ static void test_fired_toggles_four_times_a_second(void)
 
 /* ---- Cross-mode: no two modes must ever look the same at the same instant */
 
-static void test_the_four_modes_never_look_the_same_across_a_full_period(void)
+static void test_the_five_modes_never_look_the_same_across_a_full_period(void)
 {
-    /* Over one full IDLE/FIRED period (the longest of the four, so it also
-     * covers four full UNPAIRED periods), UNPAIRED, IDLE and FIRED must
-     * each show both an on and an off sample -- if any collapsed to
-     * constant, it could alias with ARMED's constant-on. */
+    /* Over one full IDLE/FIRED period (the longest of the five, so it also
+     * covers four full UNPAIRED periods and five full ARMING periods),
+     * UNPAIRED, IDLE, ARMING and FIRED must each show both an on and an off
+     * sample -- if any collapsed to constant, it could alias with ARMED's
+     * constant-on. */
     bool unpaired_on = false, unpaired_off = false;
     bool idle_on = false, idle_off = false;
+    bool arming_on = false, arming_off = false;
     bool fired_on = false, fired_off = false;
 
     for (uint32_t ms = 0; ms < STATUS_LED_IDLE_PERIOD_MS; ms++) {
@@ -197,6 +234,11 @@ static void test_the_four_modes_never_look_the_same_across_a_full_period(void)
         } else {
             idle_off = true;
         }
+        if (status_led_is_on(STATUS_LED_ARMING, ms)) {
+            arming_on = true;
+        } else {
+            arming_off = true;
+        }
         if (status_led_is_on(STATUS_LED_FIRED, ms)) {
             fired_on = true;
         } else {
@@ -208,6 +250,8 @@ static void test_the_four_modes_never_look_the_same_across_a_full_period(void)
     TEST_ASSERT_TRUE(unpaired_off);
     TEST_ASSERT_TRUE(idle_on);
     TEST_ASSERT_TRUE(idle_off);
+    TEST_ASSERT_TRUE(arming_on);
+    TEST_ASSERT_TRUE(arming_off);
     TEST_ASSERT_TRUE(fired_on);
     TEST_ASSERT_TRUE(fired_off);
 }
@@ -256,11 +300,15 @@ int main(void)
     RUN_TEST(test_idle_repeats_every_second);
     RUN_TEST(test_idle_toggles_twice_a_second);
     RUN_TEST(test_idle_pulse_is_visible_in_every_possible_one_second_window);
+    RUN_TEST(test_arming_is_on_at_the_start_of_its_period);
+    RUN_TEST(test_arming_is_off_in_the_second_half_of_its_period);
+    RUN_TEST(test_arming_repeats_every_200ms);
+    RUN_TEST(test_arming_toggles_ten_times_a_second);
     RUN_TEST(test_fired_pulses_twice_at_the_start_of_its_period);
     RUN_TEST(test_fired_is_off_for_the_rest_of_its_period);
     RUN_TEST(test_fired_repeats_every_second);
     RUN_TEST(test_fired_toggles_four_times_a_second);
-    RUN_TEST(test_the_four_modes_never_look_the_same_across_a_full_period);
+    RUN_TEST(test_the_five_modes_never_look_the_same_across_a_full_period);
     RUN_TEST(test_fired_and_idle_disagree_partway_through_their_shared_period);
     RUN_TEST(test_an_unrecognized_mode_reads_as_off);
     return UNITY_END();

@@ -356,23 +356,55 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
 
 /* Mirrors the release's own reported trap_cycle state into this node's
  * station-facing node_state -- see this file's header comment on why the
- * reader no longer decides "armed" on its own. Reuses
- * station_node_state_arm()/disarm()/mark_fired() completely unchanged:
- * their own FIRED/FAULT guards already protected the old ARM/DISARM
- * downlink path from clobbering a fault this reader had already reported,
- * or a capture it had already confirmed, and that same protection now
- * applies to the release's own reports instead. TRAP_CYCLE_ARMING has no
- * uplink state of its own (messages.md's `state` byte is idle/armed/fired/
- * fault only): reporting it as not-yet-armed, via disarm(), is the honest
- * choice -- the mechanism has not reached its stop yet, so claiming ARMED
- * before it does would be exactly the "state that was true once, presented
- * as true now" docs/pending.md warns against, just run backwards in time
- * instead of forwards. */
+ * reader no longer decides "armed" on its own.
+ *
+ * This is a REPORT arriving over the wire, not a command this file is
+ * issuing -- the distinction station_proto.h draws between
+ * station_node_state_mark_fired()/mark_fault()/mark_armed() (unconditional:
+ * a fact the trap is stating about itself) and
+ * station_node_state_arm()/disarm() (guarded: a request this node is asking
+ * the trap to grant). Getting that distinction backwards is exactly the
+ * bug this function used to have: TRAP_CYCLE_ARMED used to call
+ * station_node_state_arm(), whose FIRED/FAULT guard exists to stop a
+ * remote ARM downlink from re-arming blind -- but the person that guard
+ * exists to require was the one standing at the trap pressing the button,
+ * so a physically re-armed trap stayed stuck reporting `fired` forever.
+ * TRAP_CYCLE_ARMED now calls station_node_state_mark_armed() instead, the
+ * unconditional report added for exactly this call site -- see its own doc
+ * comment in station_proto.h for why that guard must stay exactly as it is
+ * for ARM/DISARM downlinks while this caller gets a different door.
+ *
+ * TRAP_CYCLE_FIRED already called an unconditional report
+ * (station_node_state_mark_fired()) and needed no change: a FIRED
+ * confirmation is exactly as authoritative arriving as a mirror as it is
+ * arriving over LINK_MSG_FIRED directly (service_the_link() below already
+ * calls the same function for that path).
+ *
+ * TRAP_CYCLE_IDLE and TRAP_CYCLE_ARMING both still call
+ * station_node_state_disarm(), UNCHANGED, and its ARMED-only guard is not
+ * the same mistake: neither IDLE nor ARMING is proof of anything. IDLE can
+ * mean a genuine DISARM having completed (ARMED -> IDLE, which disarm()'s
+ * guard grants), but it can just as easily mean a release that lost power
+ * and rebooted (trap_cycle_init() always yields IDLE "regardless of
+ * whatever was in memory before" -- trap_cycle.h's own comment) with no
+ * person having done anything at all. ARMING is a sweep in progress, not a
+ * completed act -- messages.md's `state` byte has no slot for it either
+ * (idle/armed/fired/fault only), so this node cannot honestly claim ARMED
+ * before the release's own wall_reached() does. Neither report is the kind
+ * of confirmed, terminal fact that mark_armed() and mark_fired() are, so
+ * neither may clear a FIRED or FAULT this reader already latched -- exactly
+ * what disarm()'s existing guard already grants for free. Concretely: if
+ * this node is FIRED and a person presses the release's arm button to
+ * re-arm it, RELEASE_STATE reports ARMING first (guard keeps this node
+ * reporting FIRED -- the last capture stands, nothing new is confirmed
+ * yet) and then ARMED once the sweep completes (mark_armed() now clears
+ * FIRED, per above) -- one clean flip from fired straight to armed, with no
+ * misleading "idle" flash in between while the mechanism is still winding. */
 static void apply_release_state(uint8_t release_state)
 {
     switch (release_state) {
     case TRAP_CYCLE_ARMED:
-        station_node_state_arm(&node_state);
+        station_node_state_mark_armed(&node_state);
         break;
     case TRAP_CYCLE_FIRED:
         station_node_state_mark_fired(&node_state);

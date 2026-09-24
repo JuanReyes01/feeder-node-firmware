@@ -217,6 +217,36 @@ void station_node_state_arm(station_node_state_t *st);
 void station_node_state_disarm(station_node_state_t *st);
 void station_node_state_mark_fired(station_node_state_t *st);
 
+/* A physically confirmed ARMED report from the release board -- the trap's
+ * own mechanism reached its mechanical stop, which only happens because a
+ * person placed the cord and pressed the arm button (trap_cycle_on_arm_press,
+ * components/trap_cycle). This is a *report*, not a command, the same
+ * distinction station_node_state_mark_fired() and station_node_state_mark_fault()
+ * already draw: a live update about what the trap physically is, not a
+ * request asking it to become something. The station side already settled
+ * which one a live update gets: Registry.heartbeat() (feeder-field-station)
+ * sets `trap.state = state` unconditionally, commented "a live report is
+ * always the newest one" -- the release board is the authority on
+ * armed/fired for exactly the same reason the node is the authority for the
+ * station: neither is guessing, both are relaying what just happened.
+ *
+ * station_node_state_arm()'s own FIRED/FAULT guard is UNCHANGED and still
+ * exactly right for what it guards: an ARM downlink from the station is a
+ * remote command with nobody at the trap to have checked it, and must keep
+ * refusing to blindly re-arm a trap that may be holding an animal or sitting
+ * on an unexamined fault. This function is a second door for a different
+ * caller -- apps/reader/main.c's apply_release_state(), mirroring what the
+ * release just said about itself, where the person the first door's guard
+ * exists to require was the one standing there pressing the button -- not a
+ * wider version of the first door. Transitions unconditionally from any
+ * state, including FIRED and FAULT: this is the fix for the bench bug where
+ * a physically re-armed trap stayed stuck reporting `fired` forever, because
+ * the mirror used to call station_node_state_arm() and ran straight into its
+ * command guard. ARM/DISARM downlink handling must keep calling
+ * station_node_state_arm()/station_node_state_disarm(), unchanged -- only
+ * the release's own RELEASE_STATE report calls this one. */
+void station_node_state_mark_armed(station_node_state_t *st);
+
 /* A capture attempt that cannot say whether it worked -- FIRE sent but no
  * LINK_MSG_FIRED confirmed it within components/pending_capture's timeout,
  * or the release answered with LINK_MSG_FIRE_FAILED outright. From any

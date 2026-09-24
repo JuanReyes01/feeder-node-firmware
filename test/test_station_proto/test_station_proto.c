@@ -378,6 +378,89 @@ static void test_reset_while_armed_does_not_disarm_the_trap(void)
     TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
 }
 
+/* ---- Mirroring a physical re-arm: a report, not a command ---------------
+ * apply_release_state() (apps/reader/main.c) is the release's RELEASE_STATE
+ * mirrored into this node's own state -- not a downlink command -- so it
+ * must not run into station_node_state_arm()'s command guard. This is the
+ * bench bug: a trap physically re-armed after firing stayed stuck reporting
+ * `fired` forever. */
+
+/* RED, before station_node_state_mark_armed() existed: this referenced a
+ * function this file had not declared or implemented yet, so the suite
+ * failed to link -- "undefined reference to station_node_state_mark_armed"
+ * -- for exactly the stated reason: the mirror had no report-only path yet.
+ *
+ * Kill: implementing station_node_state_mark_armed() by calling
+ * station_node_state_arm() internally -- i.e. routing the mirror back
+ * through the command guard, the actual bug this fix closes -- brings that
+ * guard back for a caller that must never have it: this assertion then
+ * fails (FIRED/2 instead of ARMED/1), reproducing the bench measurement
+ * exactly. Confirmed live by temporarily doing exactly that substitution. */
+static void test_mark_armed_reaches_armed_from_a_fired_trap(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fired(&st);
+
+    station_node_state_mark_armed(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
+}
+
+/* Same physical evidence, the other escape hatch station_node_state_arm()
+ * guards against: a release reporting ARMED after a FAULT is exactly as
+ * authoritative as after FIRED -- see station_node_state_mark_armed()'s own
+ * doc comment for why both get the unconditional report treatment that
+ * arm()'s guard denies them from the command side.
+ *
+ * Kill: the same call-arm()-internally substitution above also fails this
+ * one (FAULT/3 instead of ARMED/1) -- confirmed live. */
+static void test_mark_armed_reaches_armed_from_a_faulted_trap(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_mark_fault(&st);
+
+    station_node_state_mark_armed(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
+}
+
+/* Kill: a mark_armed() that forgets to write st->state at all makes this
+ * fail (0 instead of 1) -- confirmed live. */
+static void test_mark_armed_reaches_armed_from_idle(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    station_node_state_mark_armed(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
+}
+
+/* The command door this fix must NOT widen: station_node_state_arm() keeps
+ * refusing FIRED exactly as before -- mark_armed() is a second, separate
+ * function, not a relaxed guard on this one. Same assertions as the
+ * existing test_a_fired_trap_cannot_be_re_armed_remotely above; repeated
+ * here, next to mark_armed()'s own tests, so a future reader sees both
+ * doors' behavior side by side without hunting for the other one.
+ *
+ * Kill: merging mark_armed() into arm() (deleting the guard, or calling
+ * arm() from the mirror instead of adding a new function) makes this fail
+ * (ARMED/1 instead of FIRED/2) -- confirmed live. */
+static void test_arm_still_refuses_a_fired_trap_after_mark_armed_exists(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fired(&st);
+
+    station_node_state_arm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
 /* ---- FAULT: the node-state side, mirroring FIRED's own escape hatch ------
  * design.md's device-1 state diagram (docs/design.md section 3.6) puts
  * `Fault` at the same standing as `Fired`: reached from ARMED or IDLE,
@@ -500,6 +583,10 @@ int main(void)
     RUN_TEST(test_mark_fired_leaves_the_trap_not_armed);
     RUN_TEST(test_a_fired_trap_cannot_be_re_armed_remotely);
     RUN_TEST(test_disarm_does_not_touch_a_fired_trap);
+    RUN_TEST(test_mark_armed_reaches_armed_from_a_fired_trap);
+    RUN_TEST(test_mark_armed_reaches_armed_from_a_faulted_trap);
+    RUN_TEST(test_mark_armed_reaches_armed_from_idle);
+    RUN_TEST(test_arm_still_refuses_a_fired_trap_after_mark_armed_exists);
     RUN_TEST(test_reset_returns_a_fired_trap_to_idle);
     RUN_TEST(test_reset_while_idle_is_a_harmless_no_op);
     RUN_TEST(test_reset_while_armed_does_not_disarm_the_trap);

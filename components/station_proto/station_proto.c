@@ -128,6 +128,15 @@ void station_node_state_mark_fired(station_node_state_t *st)
     st->state = STATION_STATE_FIRED;
 }
 
+void station_node_state_mark_armed(station_node_state_t *st)
+{
+    /* Unconditional, unlike arm(): see this function's header comment for
+     * why a physical report of ARMED must be able to clear FIRED or FAULT
+     * the same way mark_fired()/mark_fault() already clear whatever the
+     * trap was doing before. */
+    st->state = STATION_STATE_ARMED;
+}
+
 void station_node_state_mark_fault(station_node_state_t *st)
 {
     st->state = STATION_STATE_FAULT;

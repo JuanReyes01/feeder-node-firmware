@@ -1,0 +1,320 @@
+/* station_proto component tests.
+ *
+ * The uplink vectors (HB_*, CAP_*) are pinned against real output from the
+ * station's own feeder_station.domain.payloads decoders -- the specification
+ * this component must match, not a hand-derived expectation. The downlink
+ * vectors (ARM_*, DISARM) are pinned against that module's own encoders,
+ * for the same reason in the other direction: payloads.py is the side of
+ * this link that was implemented first (messages.md's own words), so its
+ * encoders are what a real station will actually put on the wire.
+ *
+ * Regenerate every vector with:
+ *
+ *   cd feeder-field-station
+ *   PYTHONPATH=src python3 - <<'PY'
+ *   from feeder_station.domain import payloads as p
+ *
+ *   def le(n, width):
+ *       return [(n >> (8 * i)) & 0xFF for i in range(width)]
+ *
+ *   def hb_bytes(state, battery_mv, clock_epoch, clock_source,
+ *                targets_version, reads_today, last_read_epoch):
+ *       b = ([state] + le(battery_mv, 2) + le(clock_epoch, 4) + [clock_source]
+ *            + le(targets_version, 2) + le(reads_today, 2)
+ *            + le(last_read_epoch, 4))
+ *       assert len(b) == 16
+ *       return bytes(b)
+ *
+ *   def cap_bytes(tag, epoch, state_after):
+ *       b = list(tag) + le(epoch, 4) + [state_after]
+ *       assert len(b) == 12
+ *       return bytes(b)
+ *
+ *   hb_a = hb_bytes(2, 4090, 1735000000, 1, 7, 42, 1735000500)
+ *   print("HB_A", [hex(x) for x in hb_a], p.decode_heartbeat(hb_a))
+ *
+ *   hb_b = hb_bytes(0, 0, 0, 0, 0, 0, 0)
+ *   print("HB_B", [hex(x) for x in hb_b], p.decode_heartbeat(hb_b))
+ *
+ *   hb_c = hb_bytes(1, 0, 0, 0, 0, 3, 0)
+ *   print("HB_C", [hex(x) for x in hb_c], p.decode_heartbeat(hb_c))
+ *
+ *   tag = bytes([0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06])
+ *   cap_a = cap_bytes(tag, 1735000600, 2)
+ *   print("CAP_A", [hex(x) for x in cap_a], p.decode_captured(cap_a))
+ *
+ *   print("ARM_A", [hex(x) for x in p.encode_arm(expires_epoch=0)])
+ *   print("ARM_B", [hex(x) for x in p.encode_arm(expires_epoch=1735003600)])
+ *   print("DISARM", [hex(x) for x in p.encode_disarm()])
+ *   PY
+ *
+ * and paste the new bytes back into the arrays below. HB_A/CAP_A also prove
+ * the length + field-order + endianness together: every field holds a
+ * distinct, non-zero value, so a swapped byte order or a shifted field
+ * boundary changes the decoded value rather than silently agreeing by
+ * coincidence (an all-zero vector cannot tell that apart). HB_B and HB_C are
+ * this slice's actual production values -- no battery or clock hardware --
+ * kept separate so a change to those defaults shows up as its own failure.
+ */
+#include <string.h>
+#include <unity.h>
+
+#include "station_proto.h"
+
+static uint8_t out[64];
+
+void setUp(void) { memset(out, 0xAA, sizeof(out)); }
+void tearDown(void) {}
+
+/* ---- HEARTBEAT: cross-implementation vectors ---------------------------- */
+
+static const uint8_t HB_A[] = {
+    0x02, 0xFA, 0x0F, 0xC0, 0xFF, 0x69, 0x67, 0x01,
+    0x07, 0x00, 0x2A, 0x00, 0xB4, 0x01, 0x6A, 0x67,
+};
+
+static const uint8_t HB_B[] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const uint8_t HB_C[] = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static void test_heartbeat_matches_the_stations_decoder_field_by_field(void)
+{
+    const station_heartbeat_t hb = {
+        .state = STATION_STATE_FIRED, .battery_mv = 4090,
+        .clock_epoch = 1735000000, .clock_source = STATION_CLOCK_RTC,
+        .targets_version = 7, .reads_today = 42, .last_read_epoch = 1735000500,
+    };
+    size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(STATION_HEARTBEAT_PAYLOAD_BYTES, len);
+    TEST_ASSERT_EQUAL_size_t(sizeof(HB_A), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HB_A, out, sizeof(HB_A));
+}
+
+static void test_heartbeat_at_boot_reports_no_battery_and_no_clock(void)
+{
+    /* The exact frame this slice sends: no sensing hardware, no RTC read
+     * yet, idle, nothing seen today. */
+    const station_heartbeat_t hb = {
+        .state = STATION_STATE_IDLE, .battery_mv = 0,
+        .clock_epoch = 0, .clock_source = STATION_CLOCK_UNSET,
+        .targets_version = 0, .reads_today = 0, .last_read_epoch = 0,
+    };
+    size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(HB_B), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HB_B, out, sizeof(HB_B));
+}
+
+static void test_heartbeat_while_armed_still_reports_no_battery_and_no_clock(void)
+{
+    const station_heartbeat_t hb = {
+        .state = STATION_STATE_ARMED, .battery_mv = 0,
+        .clock_epoch = 0, .clock_source = STATION_CLOCK_UNSET,
+        .targets_version = 0, .reads_today = 3, .last_read_epoch = 0,
+    };
+    size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(HB_C), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HB_C, out, sizeof(HB_C));
+}
+
+static void test_heartbeat_refuses_a_buffer_that_does_not_fit(void)
+{
+    uint8_t tiny[STATION_HEARTBEAT_PAYLOAD_BYTES - 1];
+    const station_heartbeat_t hb = {0};
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_heartbeat(&hb, tiny, sizeof(tiny)));
+}
+
+/* ---- CAPTURED: cross-implementation vector ------------------------------ */
+
+static const uint8_t CAP_A[] = {
+    0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,
+    0x18, 0x02, 0x6A, 0x67, 0x02,
+};
+
+static void test_captured_matches_the_stations_decoder_field_by_field(void)
+{
+    const station_captured_t cap = {
+        .tag = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06},
+        .epoch = 1735000600,
+        .state_after = STATION_STATE_FIRED,
+    };
+    size_t len = station_encode_captured(&cap, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(STATION_CAPTURED_PAYLOAD_BYTES, len);
+    TEST_ASSERT_EQUAL_size_t(sizeof(CAP_A), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(CAP_A, out, sizeof(CAP_A));
+}
+
+static void test_captured_refuses_a_buffer_that_does_not_fit(void)
+{
+    uint8_t tiny[STATION_CAPTURED_PAYLOAD_BYTES - 1];
+    const station_captured_t cap = {0};
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_captured(&cap, tiny, sizeof(tiny)));
+}
+
+/* ---- ARM / DISARM: cross-implementation vectors, station's own encoders - */
+
+static const uint8_t ARM_A[] = {0x00, 0x00, 0x00, 0x00}; /* expires=0: until disarmed */
+static const uint8_t ARM_B[] = {0xD0, 0x0D, 0x6A, 0x67}; /* expires=1735003600 */
+
+static void test_arm_decodes_expires_zero_as_until_disarmed(void)
+{
+    station_arm_t arm;
+    TEST_ASSERT_TRUE(station_decode_arm(ARM_A, sizeof(ARM_A), &arm));
+    TEST_ASSERT_EQUAL_UINT32(0, arm.expires_epoch);
+}
+
+static void test_arm_decodes_a_real_expiry_matching_the_stations_own_encoder(void)
+{
+    station_arm_t arm;
+    TEST_ASSERT_TRUE(station_decode_arm(ARM_B, sizeof(ARM_B), &arm));
+    TEST_ASSERT_EQUAL_UINT32(1735003600, arm.expires_epoch);
+}
+
+static void test_arm_rejects_a_payload_that_is_not_exactly_four_bytes(void)
+{
+    station_arm_t arm;
+    TEST_ASSERT_FALSE(station_decode_arm(ARM_A, sizeof(ARM_A) - 1, &arm));
+    TEST_ASSERT_FALSE(station_decode_arm(ARM_A, 0, NULL));
+}
+
+static void test_disarm_accepts_the_stations_own_empty_payload(void)
+{
+    TEST_ASSERT_TRUE(station_decode_disarm(NULL, 0));
+}
+
+static void test_disarm_rejects_a_payload_that_should_not_exist(void)
+{
+    const uint8_t stray[] = {0x01};
+    TEST_ASSERT_FALSE(station_decode_disarm(stray, sizeof(stray)));
+}
+
+/* ---- Node state: idle / armed / fired, and the fire gate ---------------- */
+
+static void test_node_state_starts_idle_and_not_armed(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_arm_then_disarm_returns_to_idle(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    station_node_state_arm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
+
+    station_node_state_disarm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_disarm_while_idle_is_a_harmless_no_op(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_disarm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+}
+
+static void test_arm_is_idempotent(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_arm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
+}
+
+static void test_mark_fired_leaves_the_trap_not_armed(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+
+    station_node_state_mark_fired(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_a_fired_trap_cannot_be_re_armed_remotely(void)
+{
+    /* messages.md open question #3 is unresolved: this slice's answer is
+     * "no", because nothing here models a remote reset. A command to arm
+     * a fired trap must not make it fireable again without a physical
+     * reset -- that is the mechanical act of resetting the release, not a
+     * protocol message. */
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fired(&st);
+
+    station_node_state_arm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+static void test_disarm_does_not_touch_a_fired_trap(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    station_node_state_mark_fired(&st);
+
+    station_node_state_disarm(&st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+}
+
+/* ---- msg_id sequence ----------------------------------------------------- */
+
+static void test_msg_id_sequence_starts_at_one_and_increments(void)
+{
+    station_msg_id_seq_t seq;
+    station_msg_id_seq_init(&seq);
+    TEST_ASSERT_EQUAL_UINT16(1, station_msg_id_seq_next(&seq));
+    TEST_ASSERT_EQUAL_UINT16(2, station_msg_id_seq_next(&seq));
+    TEST_ASSERT_EQUAL_UINT16(3, station_msg_id_seq_next(&seq));
+}
+
+static void test_msg_id_sequence_wraps_like_any_uint16(void)
+{
+    station_msg_id_seq_t seq;
+    station_msg_id_seq_init(&seq);
+    seq.next_id = 0xFFFF;
+    TEST_ASSERT_EQUAL_UINT16(0xFFFF, station_msg_id_seq_next(&seq));
+    TEST_ASSERT_EQUAL_UINT16(0x0000, station_msg_id_seq_next(&seq));
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_heartbeat_matches_the_stations_decoder_field_by_field);
+    RUN_TEST(test_heartbeat_at_boot_reports_no_battery_and_no_clock);
+    RUN_TEST(test_heartbeat_while_armed_still_reports_no_battery_and_no_clock);
+    RUN_TEST(test_heartbeat_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_captured_matches_the_stations_decoder_field_by_field);
+    RUN_TEST(test_captured_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_arm_decodes_expires_zero_as_until_disarmed);
+    RUN_TEST(test_arm_decodes_a_real_expiry_matching_the_stations_own_encoder);
+    RUN_TEST(test_arm_rejects_a_payload_that_is_not_exactly_four_bytes);
+    RUN_TEST(test_disarm_accepts_the_stations_own_empty_payload);
+    RUN_TEST(test_disarm_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_node_state_starts_idle_and_not_armed);
+    RUN_TEST(test_arm_then_disarm_returns_to_idle);
+    RUN_TEST(test_disarm_while_idle_is_a_harmless_no_op);
+    RUN_TEST(test_arm_is_idempotent);
+    RUN_TEST(test_mark_fired_leaves_the_trap_not_armed);
+    RUN_TEST(test_a_fired_trap_cannot_be_re_armed_remotely);
+    RUN_TEST(test_disarm_does_not_touch_a_fired_trap);
+    RUN_TEST(test_msg_id_sequence_starts_at_one_and_increments);
+    RUN_TEST(test_msg_id_sequence_wraps_like_any_uint16);
+    return UNITY_END();
+}

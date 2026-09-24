@@ -1,0 +1,121 @@
+#include "station_proto.h"
+
+/* Little-endian field writers. link_frame.c and cobs.c both do this
+ * byte-by-byte rather than a struct cast, for the same reason: a cast
+ * assumes the host's own endianness and struct packing agree with the wire,
+ * which is exactly the class of bug this file exists to keep out. */
+
+static uint8_t *put_u16le(uint8_t *out, uint16_t v)
+{
+    out[0] = (uint8_t)(v & 0xFF);
+    out[1] = (uint8_t)((v >> 8) & 0xFF);
+    return out + 2;
+}
+
+static uint8_t *put_u32le(uint8_t *out, uint32_t v)
+{
+    out[0] = (uint8_t)(v & 0xFF);
+    out[1] = (uint8_t)((v >> 8) & 0xFF);
+    out[2] = (uint8_t)((v >> 16) & 0xFF);
+    out[3] = (uint8_t)((v >> 24) & 0xFF);
+    return out + 4;
+}
+
+static uint32_t get_u32le(const uint8_t *in)
+{
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) |
+           ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
+size_t station_encode_heartbeat(const station_heartbeat_t *hb, uint8_t *out, size_t out_cap)
+{
+    if (out_cap < STATION_HEARTBEAT_PAYLOAD_BYTES) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    *p++ = hb->state;
+    p = put_u16le(p, hb->battery_mv);
+    p = put_u32le(p, hb->clock_epoch);
+    *p++ = hb->clock_source;
+    p = put_u16le(p, hb->targets_version);
+    p = put_u16le(p, hb->reads_today);
+    p = put_u32le(p, hb->last_read_epoch);
+
+    return (size_t)(p - out);
+}
+
+size_t station_encode_captured(const station_captured_t *cap, uint8_t *out, size_t out_cap)
+{
+    if (out_cap < STATION_CAPTURED_PAYLOAD_BYTES) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    for (int i = 0; i < STATION_TAG_BYTES; i++) {
+        *p++ = cap->tag[i];
+    }
+    p = put_u32le(p, cap->epoch);
+    *p++ = cap->state_after;
+
+    return (size_t)(p - out);
+}
+
+bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
+{
+    if (len != STATION_ARM_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    out->expires_epoch = get_u32le(payload);
+    return true;
+}
+
+bool station_decode_disarm(const uint8_t *payload, size_t len)
+{
+    (void)payload;
+    /* messages.md: DISARM's payload is "--". A frame declaring any payload
+     * bytes at all does not match the message it claims to be. */
+    return len == 0;
+}
+
+void station_node_state_init(station_node_state_t *st)
+{
+    st->state = STATION_STATE_IDLE;
+}
+
+void station_node_state_arm(station_node_state_t *st)
+{
+    /* A fired trap stays fired: see the header comment on this type. */
+    if (st->state != STATION_STATE_FIRED) {
+        st->state = STATION_STATE_ARMED;
+    }
+}
+
+void station_node_state_disarm(station_node_state_t *st)
+{
+    if (st->state == STATION_STATE_ARMED) {
+        st->state = STATION_STATE_IDLE;
+    }
+}
+
+void station_node_state_mark_fired(station_node_state_t *st)
+{
+    st->state = STATION_STATE_FIRED;
+}
+
+bool station_node_state_is_armed(const station_node_state_t *st)
+{
+    return st->state == STATION_STATE_ARMED;
+}
+
+void station_msg_id_seq_init(station_msg_id_seq_t *seq)
+{
+    seq->next_id = 1; /* see the header comment: 0 reads as "unset" */
+}
+
+uint16_t station_msg_id_seq_next(station_msg_id_seq_t *seq)
+{
+    uint16_t id = seq->next_id;
+    seq->next_id = (uint16_t)(seq->next_id + 1); /* wraps like any uint16_t */
+    return id;
+}

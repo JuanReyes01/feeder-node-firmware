@@ -1,12 +1,16 @@
 /* Device 1 — reader, phases P1 + P2.
  *
  * Reads the RFID module and, when a tag matching the (temporary, hardcoded)
- * target passes while the trap is armed, asks its paired release to fire and
- * reports the capture to the station. It then reports how long the trigger
- * path took, from the tag being parsed to the release confirming: the number
- * the trap design rests on and that nobody had until P1.
+ * target passes while the trap is armed, asks its paired release to fire.
+ * A capture is reported to the station only once the release confirms it
+ * fired (components/pending_capture) -- not the instant FIRE is sent, which
+ * this bench's own P0 bring-up found reported captures for a servo that
+ * never moved. An unconfirmed fire is reported as a FAULT instead
+ * (STATION_FAULT_SERVO_STALLED), and a release that stops answering at all
+ * is reported the same way (STATION_FAULT_RELEASE_UNREACHABLE,
+ * components/peer_liveness) rather than keeping the trap shown as armed.
  *
- * P2 adds the station link: HEARTBEAT/CAPTURED uplink and ARM/DISARM
+ * P2 adds the station link: HEARTBEAT/CAPTURED/FAULT uplink and ARM/DISARM
  * downlink, framed with COBS over the same USB-serial port the board is
  * flashed and console-logged through (UART0) -- see station_uart_init()'s
  * comment for why that is not "free" the way P1's assumption first read.
@@ -33,6 +37,8 @@
 #include "button_debounce.h"
 #include "cobs.h"
 #include "link_frame.h"
+#include "peer_liveness.h"
+#include "pending_capture.h"
 #include "rfid_frame.h"
 #include "station_proto.h"
 #include "status_led.h"
@@ -47,12 +53,26 @@ static const char *TAG = "reader";
 
 static uint8_t release_mac[TRIGGER_LINK_MAC_BYTES];
 static bool paired = false;
+static peer_liveness_t release_liveness;
 
 /* When the tag was parsed. The number that matters is from here to the
  * release's confirmation: everything the animal's presence has to outlast. */
 static int64_t tag_seen_us = 0;
-static bool awaiting_fired = false;
 static int64_t last_fire_us = 0;
+
+/* Tracks the one fire this reader can have in flight at a time, from the
+ * moment FIRE is sent to the moment the release confirms it, says it could
+ * not, or the timeout runs out -- see components/pending_capture. This is
+ * the fix for the bug this repository's bench found: a capture used to be
+ * reported the instant FIRE was sent, not when it was confirmed. */
+static pending_capture_t capture;
+
+/* A short, fixed bound on how much of a FIRE_FAILED reason (or any other
+ * FAULT detail) this app forwards to the station -- generous for anything
+ * this codebase actually produces (see send_fault()'s call sites), and
+ * small enough that a corrupt or hostile payload_len cannot make a FAULT
+ * uplink balloon past what messages.md's 200-byte payload limit allows. */
+#define FAULT_DETAIL_MAX 32
 
 /* TEMPORARY: stands in for SET_TARGETS (0x83), which is a later protocol
  * slice (docs/protocol/messages.md) -- a real target list is not built here.
@@ -93,6 +113,7 @@ static void discover_release(void)
             frame.msg_type == LINK_MSG_RELEASE_STATE) {
             memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
             paired = true;
+            peer_liveness_mark_contact(&release_liveness, rx.received_us);
             ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
                      release_mac[0], release_mac[1], release_mac[2],
                      release_mac[3], release_mac[4], release_mac[5]);
@@ -104,10 +125,14 @@ static void discover_release(void)
     }
 }
 
-/* Returns whether FIRE was actually sent. The caller uses this to decide
- * whether a capture genuinely happened -- CAPTURED's state_after must be the
- * state the trap is really in, not the state a tag read merely asked for
- * (see send_captured()'s comment). */
+/* Returns whether FIRE was actually sent. This is *not* whether a capture
+ * happened -- ESP-NOW send is not delivery, and delivery is not proof the
+ * servo moved. Sending FIRE only starts a pending_capture; whether it
+ * becomes a genuine CAPTURED, a FAULT, or nothing at all (a stale/duplicate
+ * outcome) is decided later, in service_the_link() and
+ * check_pending_capture_timeout(), the moment -- or if -- the release
+ * actually answers. Reporting a capture here, on send alone, was the bug
+ * this fix closes. */
 static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
 {
     if (!paired) {
@@ -118,70 +143,21 @@ static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
         return false;
     }
 
-    last_fire_us = esp_timer_get_time();
-    awaiting_fired = true;
+    int64_t now = esp_timer_get_time();
+    if (!pending_capture_begin(&capture, tag, now)) {
+        /* A previous fire is still AWAITING confirmation -- see
+         * pending_capture.h's own doc comment for why a second, overlapping
+         * one is refused rather than started. FIRE_COOLDOWN_MS above
+         * already makes this rare in practice (it is far longer than
+         * PENDING_CAPTURE_TIMEOUT_US), but this is the state machine's own,
+         * independent guarantee, not dependent on that cooldown value. */
+        return false;
+    }
+
+    last_fire_us = now;
     trigger_link_send(release_mac, LINK_MSG_FIRE, tag, RFID_TAG_BYTES);
     ESP_LOGI(TAG, "FIRE sent");
     return true;
-}
-
-/* Drains whatever the release has said. Called with no wait, from the loop. */
-static void service_the_link(void)
-{
-    trigger_link_rx_t rx;
-    while (trigger_link_receive(&rx, 0)) {
-        link_frame_t frame;
-        if (!link_frame_decode(rx.raw, rx.len, &frame)) {
-            continue;
-        }
-
-        if (frame.msg_type == LINK_MSG_FIRED && awaiting_fired) {
-            int64_t total_us = rx.received_us - tag_seen_us;
-            uint16_t servo_ms = frame.payload_len >= 2
-                                    ? (uint16_t)(frame.payload[0] | (frame.payload[1] << 8))
-                                    : 0;
-            ESP_LOGI(TAG, "CONFIRMED: %" PRId64 " us from tag to confirmation "
-                          "(servo command %" PRIu16 " ms)", total_us, servo_ms);
-            awaiting_fired = false;
-        } else if (frame.msg_type == LINK_MSG_FIRE_FAILED) {
-            ESP_LOGW(TAG, "the release could not fire");
-            awaiting_fired = false;
-        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE && !paired) {
-            /* A late answer to a discovery ping. discover_release() only
-             * listened for five seconds at boot, so a release that was still
-             * starting -- or simply not powered yet -- could never be paired
-             * with afterwards, and the reader would spend the rest of its life
-             * reading tags and firing nothing. Pairing is not a boot-time
-             * event: accept the reply whenever it arrives. */
-            memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-            paired = true;
-            ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
-                     release_mac[0], release_mac[1], release_mac[2],
-                     release_mac[3], release_mac[4], release_mac[5]);
-        }
-    }
-}
-
-/* Keeps asking, quietly, for as long as nobody has answered. One broadcast
- * every few seconds costs nothing and removes the single most brittle thing
- * about the bench setup: that the two boards had to be started in the right
- * order. The reply is picked up by service_the_link() above, so this never
- * blocks the loop that is reading tags. */
-#define REDISCOVER_EVERY_MS 5000
-
-static void maybe_ping_for_release(void)
-{
-    static int64_t last_ping_us = 0;
-
-    if (paired) {
-        return;
-    }
-    const int64_t now = esp_timer_get_time();
-    if (last_ping_us != 0 && (now - last_ping_us) / 1000 < REDISCOVER_EVERY_MS) {
-        return;
-    }
-    last_ping_us = now;
-    trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
 }
 
 /* The station link rides UART0, the pins already wired to the board's onboard
@@ -320,6 +296,155 @@ static void send_captured(const uint8_t tag[RFID_TAG_BYTES])
     uint8_t payload[STATION_CAPTURED_PAYLOAD_BYTES];
     size_t len = station_encode_captured(&cap, payload, sizeof(payload));
     send_station_frame(STATION_MSG_CAPTURED, payload, (uint8_t)len);
+}
+
+/* detail may be longer than this file wants to forward (see
+ * FAULT_DETAIL_MAX's own comment); out_cap is sized so
+ * station_encode_fault() only ever fails when a caller passed more detail
+ * than that bound already ruled out, which no call site in this file does. */
+static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
+{
+    const station_fault_t fault = {
+        .code = code,
+        .detail = detail_len != 0 ? detail : NULL,
+        .detail_len = detail_len,
+    };
+
+    uint8_t payload[1 + FAULT_DETAIL_MAX];
+    size_t len = station_encode_fault(&fault, payload, sizeof(payload));
+    if (len == 0) {
+        return; /* cannot happen while every caller respects FAULT_DETAIL_MAX */
+    }
+    send_station_frame(STATION_MSG_FAULT, payload, (uint8_t)len);
+}
+
+/* Drains whatever the release has said. Called with no wait, from the loop. */
+static void service_the_link(void)
+{
+    trigger_link_rx_t rx;
+    while (trigger_link_receive(&rx, 0)) {
+        link_frame_t frame;
+        if (!link_frame_decode(rx.raw, rx.len, &frame)) {
+            continue;
+        }
+
+        if (paired && memcmp(rx.peer, release_mac, TRIGGER_LINK_MAC_BYTES) == 0) {
+            /* Any frame from the paired release is proof it is here, now --
+             * not only a reply to a keepalive ping. See peer_liveness.h's
+             * own doc comment. */
+            peer_liveness_mark_contact(&release_liveness, rx.received_us);
+        }
+
+        if (frame.msg_type == LINK_MSG_FIRED) {
+            if (pending_capture_on_fired(&capture) == PENDING_CAPTURE_CONFIRMED) {
+                /* Only now is the trap genuinely fired: the release
+                 * confirmed it, not merely that FIRE was handed to
+                 * ESP-NOW -- see ask_the_release_to_fire()'s and
+                 * pending_capture.h's own comments. */
+                int64_t total_us = rx.received_us - tag_seen_us;
+                uint16_t servo_ms = frame.payload_len >= 2
+                                        ? (uint16_t)(frame.payload[0] | (frame.payload[1] << 8))
+                                        : 0;
+                station_node_state_mark_fired(&node_state);
+                send_captured(pending_capture_tag(&capture));
+                ESP_LOGI(TAG, "CONFIRMED: %" PRId64 " us from tag to confirmation "
+                              "(servo command %" PRIu16 " ms)", total_us, servo_ms);
+            }
+            /* else: IGNORED -- a stale or duplicate FIRED with nothing
+             * AWAITING (e.g. arriving after this fire's own timeout already
+             * reported a FAULT). See pending_capture_on_fired()'s doc
+             * comment; messages.md's own "every message must be safe to
+             * apply twice" extended to "a stale one is safe to ignore". */
+        } else if (frame.msg_type == LINK_MSG_FIRE_FAILED) {
+            if (pending_capture_on_fire_failed(&capture) == PENDING_CAPTURE_FAILED) {
+                uint8_t detail_len = frame.payload_len < FAULT_DETAIL_MAX
+                                          ? frame.payload_len
+                                          : FAULT_DETAIL_MAX;
+                station_node_state_mark_fault(&node_state);
+                send_fault(STATION_FAULT_SERVO_STALLED, frame.payload, detail_len);
+                ESP_LOGW(TAG, "the release could not fire");
+            }
+        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE && !paired) {
+            /* A late answer to a discovery ping. discover_release() only
+             * listened for five seconds at boot, so a release that was still
+             * starting -- or simply not powered yet -- could never be paired
+             * with afterwards, and the reader would spend the rest of its life
+             * reading tags and firing nothing. Pairing is not a boot-time
+             * event: accept the reply whenever it arrives. */
+            memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+            paired = true;
+            peer_liveness_mark_contact(&release_liveness, rx.received_us);
+            ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
+                     release_mac[0], release_mac[1], release_mac[2],
+                     release_mac[3], release_mac[4], release_mac[5]);
+        }
+        /* else, while already paired: RELEASE_STATE is just a keepalive
+         * reply, and the mark_contact() above already covered it. */
+    }
+}
+
+/* Polled once per loop pass, after service_the_link() has already drained
+ * anything waiting -- so a FIRED that genuinely arrived in time is always
+ * seen by pending_capture_on_fired() first and can never lose a race to
+ * this check. See pending_capture.h's own comment on
+ * PENDING_CAPTURE_TIMEOUT_US for where that budget comes from. */
+static void check_pending_capture_timeout(void)
+{
+    if (!pending_capture_poll_timeout(&capture, esp_timer_get_time())) {
+        return;
+    }
+    static const uint8_t detail[] = "no confirmation";
+    station_node_state_mark_fault(&node_state);
+    send_fault(STATION_FAULT_SERVO_STALLED, detail, (uint8_t)(sizeof(detail) - 1));
+    ESP_LOGW(TAG, "FIRE sent but never confirmed: reporting FAULT");
+}
+
+/* Polled once per loop pass. A release that has stopped answering must not
+ * keep receiving fires into the void, and must not keep being shown as
+ * armed -- docs/design.md 3.6: "a silent release makes the trap report
+ * Fault rather than pretend it can still catch something." */
+static void check_release_liveness(void)
+{
+    if (!paired) {
+        return;
+    }
+    if (peer_liveness_is_alive(&release_liveness, esp_timer_get_time())) {
+        return;
+    }
+    paired = false;
+    station_node_state_mark_fault(&node_state);
+    send_fault(STATION_FAULT_RELEASE_UNREACHABLE, NULL, 0);
+    ESP_LOGW(TAG, "release stopped answering: no longer paired");
+}
+
+/* Keeps the trigger link honest about whether a release is actually there.
+ * While unpaired, pings broadcast every REDISCOVER_EVERY_MS, looking for
+ * anyone to pair with -- unchanged from before this fix. Once paired, pings
+ * the specific release_mac every PEER_LIVENESS_KEEPALIVE_PERIOD_MS instead:
+ * the "solve the problem that makes this hard" half of this fix's pairing
+ * work. Without this, a healthy paired link carried no traffic at all until
+ * a fire, and check_release_liveness() above would have nothing to check
+ * liveness against. The reply (LINK_MSG_RELEASE_STATE) is picked up by
+ * service_the_link() above, so this never blocks the loop that is reading
+ * tags. */
+#define REDISCOVER_EVERY_MS 5000
+
+static void maybe_ping_for_release(void)
+{
+    static int64_t last_ping_us = 0;
+
+    const int64_t now = esp_timer_get_time();
+    const uint32_t period_ms = paired ? PEER_LIVENESS_KEEPALIVE_PERIOD_MS : REDISCOVER_EVERY_MS;
+    if (last_ping_us != 0 && (uint32_t)((now - last_ping_us) / 1000) < period_ms) {
+        return;
+    }
+    last_ping_us = now;
+
+    if (paired) {
+        trigger_link_send(release_mac, LINK_MSG_PING, NULL, 0);
+    } else {
+        trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
+    }
 }
 
 /* Drains whatever the station has sent, with no wait, from the loop -- same
@@ -685,12 +810,23 @@ static void update_status_led(void)
 {
     status_led_mode_t mode;
     if (!paired) {
+        /* Honest now, not just once: `paired` is cleared by
+         * check_release_liveness() the moment the release stops answering,
+         * not only ever set -- see peer_liveness.h and this fix's report. */
         mode = STATUS_LED_UNPAIRED;
     } else if (node_state.state == STATION_STATE_FIRED) {
         mode = STATUS_LED_FIRED;
     } else if (station_node_state_is_armed(&node_state)) {
         mode = STATUS_LED_ARMED;
     } else {
+        /* STATION_STATE_FAULT falls here too, reading as plain IDLE on this
+         * LED: components/status_led has no distinct FAULT pattern, and
+         * adding one -- its own enum value, its own timing, its own host
+         * tests, matching this component's existing care -- is a real,
+         * separate piece of work this fix's scope does not cover. A person
+         * at the trap still learns about a fault from the station page
+         * (this fix's FAULT uplink) or, for RELEASE_UNREACHABLE
+         * specifically, from watching this same LED read UNPAIRED. */
         mode = STATUS_LED_IDLE;
     }
 
@@ -795,6 +931,8 @@ void reader_main(void)
 #endif
     station_node_state_init(&node_state);
     button_debounce_init(&reset_button);
+    pending_capture_init(&capture);
+    peer_liveness_init(&release_liveness);
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
      * station link nothing can send ARM -- so without this the servo can never
@@ -842,6 +980,12 @@ void reader_main(void)
         update_status_led();
         service_reset_button();
         service_the_link();
+        /* Both polled right after service_the_link(), never before: a
+         * confirmation or a keepalive reply that already arrived this pass
+         * must always be seen first, so neither check below can lose a race
+         * it should have won. See each function's own doc comment. */
+        check_pending_capture_timeout();
+        check_release_liveness();
         maybe_ping_for_release();
 #ifndef READER_DIAG
         service_station_link();
@@ -895,16 +1039,15 @@ void reader_main(void)
                  * DISARM'd node inert against every tag, target or not. */
                 if (station_node_state_is_armed(&node_state) &&
                     memcmp(tag, TARGET_TAG, RFID_TAG_BYTES) == 0) {
-                    if (ask_the_release_to_fire(tag)) {
-                        /* Only now is the trap genuinely fired: FIRE was
-                         * actually sent, not merely requested (see
-                         * ask_the_release_to_fire()'s comment). If it was not
-                         * -- unpaired, or still in cooldown from a moment
-                         * ago -- the trap is still truthfully ARMED, and no
-                         * CAPTURED is sent, because nothing was captured. */
-                        station_node_state_mark_fired(&node_state);
-                        send_captured(tag);
-                    }
+                    /* FIRE is sent here, at most -- never a CAPTURED. Whether
+                     * this genuinely becomes a capture, a FAULT, or nothing
+                     * (unpaired, still in cooldown, or a fire already
+                     * AWAITING) is decided later, the moment -- or if -- the
+                     * release actually confirms it. See
+                     * ask_the_release_to_fire()'s own comment for why
+                     * reporting a capture right here, on send alone, was the
+                     * bug this fix closes. */
+                    ask_the_release_to_fire(tag);
                 }
             }
         }

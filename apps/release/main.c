@@ -3,6 +3,12 @@
  * Waits for its paired reader and moves the servo. It holds no tag list, no
  * clock and no opinion: if a FIRE arrives, the reader already decided.
  *
+ * `paired` means "a reader answered recently", not "a reader once existed":
+ * components/peer_liveness tracks the last frame heard from a reader, and
+ * this board falls back to UNPAIRED if that reader stops answering, the
+ * same way apps/reader/main.c falls back on this board -- see
+ * peer_liveness.h for why both directions need the same rule.
+ *
  * The servo runs off its own 4xAA pack; only the PWM signal and a shared
  * ground cross from this board to it.
  */
@@ -17,6 +23,7 @@
 #include "freertos/task.h"
 
 #include "link_frame.h"
+#include "peer_liveness.h"
 #include "status_led.h"
 #include "trigger_link.h"
 
@@ -50,11 +57,14 @@ static const char *TAG = "release";
 #endif
 
 /* This device has no armed state of its own -- it only ever waits and moves
- * a servo on command. Pairing here means "a reader has said hello", tracked
- * the moment a PING answers our LINK_MSG_RELEASE_STATE reply: see the
- * LINK_MSG_PING case below. Nothing ever sets this back to false; a release
- * that has ever heard from a reader has no reason to forget it. */
+ * a servo on command. Pairing here means "a reader is in contact now": set
+ * the moment a PING or FIRE arrives (see the switch in release_main()
+ * below), and cleared the moment peer_liveness_is_alive() says that reader
+ * has gone quiet. Before this fix this was set once, on the first PING, and
+ * never cleared again -- this device's own status LED then claimed "paired"
+ * indefinitely, which was "heard a reader once", not "in contact now". */
 static bool paired = false;
+static peer_liveness_t reader_liveness;
 
 static uint32_t angle_to_pulse_us(int angle)
 {
@@ -158,6 +168,7 @@ void release_main(void)
 #endif
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
+    peer_liveness_init(&reader_liveness);
 
     int64_t fired_at = 0;
     bool fired = false;
@@ -172,6 +183,13 @@ void release_main(void)
                 fired = false;
                 ESP_LOGI(TAG, "back to rest");
             }
+            /* Same rule as apps/reader/main.c's check_release_liveness(),
+             * the other direction: a reader that has gone quiet must not
+             * keep this device claiming "paired" -- see peer_liveness.h. */
+            if (paired && !peer_liveness_is_alive(&reader_liveness, esp_timer_get_time())) {
+                paired = false;
+                ESP_LOGW(TAG, "reader stopped answering: no longer paired");
+            }
             continue;
         }
 
@@ -181,16 +199,19 @@ void release_main(void)
             continue;
         }
 
+        if (frame.msg_type == LINK_MSG_PING || frame.msg_type == LINK_MSG_FIRE) {
+            /* Either message is proof a reader is here, now -- not only a
+             * PING. See peer_liveness.h's own doc comment. */
+            paired = true;
+            peer_liveness_mark_contact(&reader_liveness, rx.received_us);
+        }
+
         switch (frame.msg_type) {
         case LINK_MSG_PING:
-            /* Answer whoever is looking for a release, so the reader learns our
-             * MAC without anybody copying it by hand. A reader that PINGs is a
-             * reader that exists: that is this device's whole notion of
-             * "paired", since it keeps no peer list of its own to check
-             * against. */
+            /* Answer whoever is looking for a release, so the reader learns
+             * our MAC without anybody copying it by hand. */
             ESP_LOGI(TAG, "PING from %02X:%02X:%02X:%02X:%02X:%02X",
                      rx.peer[0], rx.peer[1], rx.peer[2], rx.peer[3], rx.peer[4], rx.peer[5]);
-            paired = true;
             trigger_link_send(rx.peer, LINK_MSG_RELEASE_STATE, NULL, 0);
             break;
 

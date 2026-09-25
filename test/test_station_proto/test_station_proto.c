@@ -193,6 +193,39 @@ static void test_disarm_rejects_a_payload_that_should_not_exist(void)
     TEST_ASSERT_FALSE(station_decode_disarm(stray, sizeof(stray)));
 }
 
+/* ---- TIME_SYNC: cross-implementation vectors, station's own encode_time_sync -
+ *
+ *   PYTHONPATH=src python3 - <<'PY'
+ *   from feeder_station.domain import payloads as p
+ *   print("TIME_SYNC_A", [hex(x) for x in p.encode_time_sync(epoch=0)])
+ *   print("TIME_SYNC_B", [hex(x) for x in p.encode_time_sync(epoch=1735689600)])
+ *   PY
+ */
+
+static const uint8_t TIME_SYNC_A[] = {0x00, 0x00, 0x00, 0x00}; /* epoch=0 */
+static const uint8_t TIME_SYNC_B[] = {0x80, 0x85, 0x74, 0x67}; /* epoch=1735689600, 2025-01-01T00:00:00Z */
+
+static void test_time_sync_decodes_epoch_zero(void)
+{
+    station_time_sync_t sync;
+    TEST_ASSERT_TRUE(station_decode_time_sync(TIME_SYNC_A, sizeof(TIME_SYNC_A), &sync));
+    TEST_ASSERT_EQUAL_UINT32(0, sync.epoch);
+}
+
+static void test_time_sync_decodes_a_real_epoch_matching_the_stations_own_encoder(void)
+{
+    station_time_sync_t sync;
+    TEST_ASSERT_TRUE(station_decode_time_sync(TIME_SYNC_B, sizeof(TIME_SYNC_B), &sync));
+    TEST_ASSERT_EQUAL_UINT32(1735689600U, sync.epoch);
+}
+
+static void test_time_sync_rejects_a_payload_that_is_not_exactly_four_bytes(void)
+{
+    station_time_sync_t sync;
+    TEST_ASSERT_FALSE(station_decode_time_sync(TIME_SYNC_A, sizeof(TIME_SYNC_A) - 1, &sync));
+    TEST_ASSERT_FALSE(station_decode_time_sync(TIME_SYNC_A, 0, NULL));
+}
+
 /* ---- FAULT: no cross-implementation vector -------------------------------
  * Unlike HEARTBEAT/CAPTURED/ARM, the station's own decoder
  * (domain/payloads.py::decode_fault) never interprets `code` -- it is an
@@ -576,6 +609,9 @@ int main(void)
     RUN_TEST(test_arm_rejects_a_payload_that_is_not_exactly_four_bytes);
     RUN_TEST(test_disarm_accepts_the_stations_own_empty_payload);
     RUN_TEST(test_disarm_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_time_sync_decodes_epoch_zero);
+    RUN_TEST(test_time_sync_decodes_a_real_epoch_matching_the_stations_own_encoder);
+    RUN_TEST(test_time_sync_rejects_a_payload_that_is_not_exactly_four_bytes);
     RUN_TEST(test_node_state_starts_idle_and_not_armed);
     RUN_TEST(test_arm_then_disarm_returns_to_idle);
     RUN_TEST(test_disarm_while_idle_is_a_harmless_no_op);

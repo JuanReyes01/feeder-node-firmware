@@ -97,6 +97,15 @@ bool station_decode_disarm(const uint8_t *payload, size_t len)
     return len == 0;
 }
 
+bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out)
+{
+    if (len != STATION_TIME_SYNC_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    out->epoch = get_u32le(payload);
+    return true;
+}
+
 void station_node_state_init(station_node_state_t *st)
 {
     st->state = STATION_STATE_IDLE;

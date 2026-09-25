@@ -7,10 +7,13 @@
  * header), never the header itself -- link_frame_encode/decode own that, and
  * apps/reader/main.c is the only place the two meet.
  *
- * Only what P2's demo needs is here: HEARTBEAT and CAPTURED uplink, ARM and
- * DISARM downlink, and the armed/fired state that gates a capture. HELLO,
- * VISIT, FAULT, SET_TARGETS, GET_STATE, TIME_SYNC, GET_BACKLOG and ACK
- * handling are messages.md's job for a later slice, not this one.
+ * HEARTBEAT and CAPTURED uplink, ARM/DISARM/TIME_SYNC downlink, and the
+ * armed/fired state that gates a capture live here. HELLO, VISIT, FAULT
+ * decode, SET_TARGETS, GET_STATE, GET_BACKLOG and ACK handling are
+ * messages.md's job for a later slice, not this one. (FAULT's own encoder
+ * is here too -- see station_encode_fault() below -- only its decode side
+ * is out of scope, since this firmware only ever sends FAULT, never
+ * receives one.)
  *
  * Every width below is pinned in messages.md's uplink/downlink tables, not
  * chosen here. The station's own decoders
@@ -31,8 +34,9 @@
 #define STATION_MSG_FAULT     0x05
 
 /* Downlink message types, messages.md "Downlink, station to node". */
-#define STATION_MSG_ARM    0x81
-#define STATION_MSG_DISARM 0x82
+#define STATION_MSG_ARM       0x81
+#define STATION_MSG_DISARM    0x82
+#define STATION_MSG_TIME_SYNC 0x85
 
 #define STATION_TAG_BYTES 7
 
@@ -47,11 +51,15 @@
 #define STATION_STATE_FIRED 2
 #define STATION_STATE_FAULT 3
 
-/* messages.md: "clock_source: 0 unset, 1 RTC". This node has no RTC wired
- * yet (the Adalogger FeatherWing's PCF8523 is on the hardware roadmap, not
- * read here), so every HEARTBEAT this slice sends reports UNSET. The station
- * renders that as a clock banner, which is the correct, honest read of a
- * node that genuinely does not know the time. */
+/* messages.md: "clock_source: 0 unset, 1 RTC" -- the two values that
+ * document pins. Numerically identical to, and kept in sync by hand with,
+ * components/pcf8523's NODE_CLOCK_SOURCE_UNSET/NODE_CLOCK_SOURCE_RTC: this
+ * component only knows wire bytes and never touches I2C (see this file's
+ * header comment), so it keeps its own copy of the two values messages.md
+ * actually pins rather than including the RTC driver just for an enum.
+ * apps/reader/main.c is the one place that reads the Adalogger's PCF8523
+ * and reports whichever of these two the read was plausible enough to
+ * justify -- see pcf8523.h's own node_clock_epoch_is_plausible(). */
 #define STATION_CLOCK_UNSET 0
 #define STATION_CLOCK_RTC   1
 
@@ -181,6 +189,23 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out);
  * payload rule in this file instead of living untested in apps/reader. */
 bool station_decode_disarm(const uint8_t *payload, size_t len);
 
+/* ---- Downlink: TIME_SYNC (0x85) ------------------------------------------
+ * Payload, messages.md: epoch(4), little endian -- byte-for-byte the same
+ * shape as ARM's expires_epoch, and decoded the same way. What the app does
+ * with epoch (write it to the PCF8523 via components/pcf8523) is outside
+ * this component: this file only ever turns wire bytes into a checked
+ * struct, never touches I2C. */
+#define STATION_TIME_SYNC_PAYLOAD_BYTES 4
+
+typedef struct {
+    uint32_t epoch;
+} station_time_sync_t;
+
+/* Decodes a TIME_SYNC payload. Returns false for anything that is not
+ * exactly STATION_TIME_SYNC_PAYLOAD_BYTES long, the same discipline
+ * station_decode_arm() applies to its own four-byte payload. */
+bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out);
+
 /* ---- Node state: the minimum this node needs to answer correctly --------
  * Four states -- idle, armed, fired, fault -- matching docs/design.md
  * section 3.6's device-1 diagram, where FIRED and FAULT sit at the same
@@ -266,10 +291,19 @@ bool station_node_state_is_armed(const station_node_state_t *st);
  * arm() is a no-op in both (see this file's header comment and messages.md
  * open question #3, now answered "yes, someone goes to the trap
  * physically" -- extended by this fix to cover a fault the same way), so
- * either state can only ever be left through this call, which
- * apps/reader/main.c wires to a physical button, never to a downlink
- * message. There is no downlink message that could: messages.md's
+ * either state can only ever be left through this call, never through a
+ * downlink message. There is no downlink message that could: messages.md's
  * downlink catalogue has nothing named "clear fault".
+ *
+ * apps/reader/main.c used to wire this to a physical button on GPIO33, but
+ * nothing was ever actually connected to that pin on the reader board --
+ * the trap cycle's own re-arm control lives entirely on the release board
+ * (components/trap_cycle), and the reader only mirrors what it reports
+ * (apply_release_state()). That dead wiring was removed to free GPIO33 for
+ * the Adalogger FeatherWing's SD card, so this function currently has no
+ * caller in this firmware; it stays as a station_proto API, host-tested on
+ * its own (test/test_station_proto), for whenever a real reset input
+ * returns to this board.
  *
  * Pressed while the trap is already IDLE: a no-op, the same "nothing to do"
  * answer disarm() gives while IDLE -- there is nothing to clear.

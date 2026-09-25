@@ -42,6 +42,16 @@
  *
  * Not here yet: the SD record and SET_TARGETS (a real target list).
  *
+ * This change adds the reader's real clock: an Adalogger FeatherWing
+ * (PCF8523 RTC over I2C) on SDA/SCL. HEARTBEAT's clock_epoch/clock_source
+ * and last_read_epoch are filled from it instead of the zeros P2 sent, an
+ * incoming TIME_SYNC (0x85) sets it, and a chip that has never been set --
+ * or whose reading fails components/pcf8523's own plausibility check --
+ * reports clock_source = unset rather than dressing up its 2000-01-01
+ * default as a real timestamp. See refresh_rtc()/current_epoch()/set_rtc()
+ * below for the I2C half; the BCD conversion and the plausibility rule
+ * themselves are components/pcf8523, host-tested on their own.
+ *
  * The RFID module is never commanded. It pushes a frame whenever it reads a
  * tag, so that path only ever receives. See components/rfid_frame for the
  * parser and its host tests, and components/station_proto for the station
@@ -53,6 +63,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -61,6 +72,7 @@
 
 #include "cobs.h"
 #include "link_frame.h"
+#include "pcf8523.h"
 #include "peer_liveness.h"
 #include "pending_capture.h"
 #include "rfid_frame.h"
@@ -111,6 +123,12 @@ static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
 static uint16_t reads_today = 0;
 static int64_t last_heartbeat_us = 0;
+
+/* Epoch of the most recent tag read, honestly zero until the first read
+ * that happens while the clock is trustworthy -- see current_epoch()'s own
+ * comment. Reported verbatim in HEARTBEAT's last_read_epoch; this file
+ * never invents a value here the way it never invents clock_epoch. */
+static uint32_t last_read_epoch = 0;
 
 /* messages.md's own open question #4: the heartbeat interval is not pinned.
  * Five seconds is short enough that "arm, then watch the page confirm on the
@@ -274,19 +292,190 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
     uart_write_bytes(STATION_UART, (const char *)&delimiter, 1);
 }
 
+/* PCF8523 real-time clock (Adalogger FeatherWing), on I2C. SDA/SCL are the
+ * FeatherWing's own pins, wired to the reader's default I2C pair -- this
+ * change's own wiring table. The FeatherWing already carries 10 kOhm
+ * pull-ups on both lines, so this driver does not also turn on the ESP32's
+ * internal ones: two pull-ups in parallel only lowers the effective
+ * resistance further, which helps nothing at the 100 kHz this driver runs
+ * at and is one less thing to reason about if it ever did not. Overridable
+ * from the build the same way every other pin in this file is. */
+#ifndef RTC_SDA_GPIO
+#define RTC_SDA_GPIO 21
+#endif
+#ifndef RTC_SCL_GPIO
+#define RTC_SCL_GPIO 22
+#endif
+#define RTC_I2C_PORT        I2C_NUM_0
+#define RTC_I2C_ADDR        0x68
+#define RTC_I2C_HZ          100000
+#define RTC_I2C_TIMEOUT_MS  100
+
+/* The PCF8523's Seconds register -- the start of the seven-byte block
+ * (Seconds..Years) components/pcf8523's pcf8523_regs_t mirrors field for
+ * field. Every read or write this driver does is one burst transaction
+ * starting here, never an individual field. */
+#define PCF8523_REG_SECONDS 0x03
+
+static i2c_master_bus_handle_t rtc_bus = NULL;
+static i2c_master_dev_handle_t rtc_dev = NULL;
+static bool rtc_present = false;
+
+/* The clock this node currently trusts, and when it was last confirmed.
+ * Refreshed at most once per heartbeat period (refresh_rtc(), called from
+ * maybe_send_heartbeat()) rather than on every tag read: an I2C
+ * transaction on that path would add latency to
+ * ask_the_release_to_fire()'s critical path, which this file's own header
+ * comment says must not happen. current_epoch() below extrapolates between
+ * refreshes with esp_timer_get_time() instead of touching the bus again. */
+static node_clock_source_t clock_source = NODE_CLOCK_SOURCE_UNSET;
+static uint32_t clock_epoch_at_refresh = 0;
+static int64_t clock_refreshed_at_us = 0;
+
+/* Brings up the I2C bus and probes for the PCF8523. Any failure here --
+ * the bus itself, the device handle, or a probe that gets no ACK -- leaves
+ * rtc_present false and every clock field this app sends stays honestly
+ * unset, the same "no sensing hardware" degradation battery_mv already
+ * uses below. A board with the FeatherWing simply not wired yet must not
+ * crash; it must report what it actually knows, which is nothing. */
+static void rtc_i2c_init(void)
+{
+    const i2c_master_bus_config_t bus_config = {
+        .i2c_port = RTC_I2C_PORT,
+        .sda_io_num = RTC_SDA_GPIO,
+        .scl_io_num = RTC_SCL_GPIO,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags = {.enable_internal_pullup = false},
+    };
+    if (i2c_new_master_bus(&bus_config, &rtc_bus) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC: could not initialise the I2C bus -- clock stays unset");
+        return;
+    }
+
+    const i2c_device_config_t dev_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = RTC_I2C_ADDR,
+        .scl_speed_hz = RTC_I2C_HZ,
+    };
+    if (i2c_master_bus_add_device(rtc_bus, &dev_config, &rtc_dev) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC: could not add the PCF8523 device -- clock stays unset");
+        return;
+    }
+
+    if (i2c_master_probe(rtc_bus, RTC_I2C_ADDR, RTC_I2C_TIMEOUT_MS) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC: no PCF8523 answered at 0x%02X -- clock stays unset", RTC_I2C_ADDR);
+        return;
+    }
+
+    rtc_present = true;
+    ESP_LOGI(TAG, "RTC: PCF8523 present on SDA=%d SCL=%d", RTC_SDA_GPIO, RTC_SCL_GPIO);
+}
+
+/* Reads the chip's seven registers in one burst transaction and updates the
+ * cached clock state. Called from maybe_send_heartbeat()'s own period; see
+ * this file's own clock_source comment for why not more often. */
+static void refresh_rtc(void)
+{
+    if (!rtc_present) {
+        return;
+    }
+
+    uint8_t reg = PCF8523_REG_SECONDS;
+    pcf8523_regs_t regs;
+    if (i2c_master_transmit_receive(rtc_dev, &reg, 1, (uint8_t *)&regs, sizeof(regs),
+                                    RTC_I2C_TIMEOUT_MS) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC: I2C read failed -- reporting unset this beat");
+        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        return;
+    }
+
+    if (pcf8523_oscillator_stopped(&regs)) {
+        /* The chip's own hardware flag: it lost power and its count is not
+         * trustworthy, whatever the bytes happen to read as. */
+        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        return;
+    }
+
+    uint32_t epoch = pcf8523_regs_to_epoch(&regs);
+    if (!node_clock_epoch_is_plausible(epoch)) {
+        /* The rule this whole change exists for: an unset PCF8523 reads
+         * back 2000-01-01 every time, and that default is not dressed up
+         * as a real timestamp here -- see pcf8523.h's own comment. */
+        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        return;
+    }
+
+    clock_epoch_at_refresh = epoch;
+    clock_refreshed_at_us = esp_timer_get_time();
+    clock_source = NODE_CLOCK_SOURCE_RTC;
+}
+
+/* Derives "now" from the last successful refresh_rtc(), extrapolated by
+ * elapsed esp_timer time rather than a fresh I2C read -- see refresh_rtc()'s
+ * comment. Returns false, *out untouched, while the clock is unset: this
+ * app never invents a reading any more than components/pcf8523 does. */
+static bool current_epoch(uint32_t *out)
+{
+    if (clock_source != NODE_CLOCK_SOURCE_RTC) {
+        return false;
+    }
+    int64_t elapsed_us = esp_timer_get_time() - clock_refreshed_at_us;
+    *out = clock_epoch_at_refresh + (uint32_t)(elapsed_us / 1000000);
+    return true;
+}
+
+/* Writes epoch to the PCF8523 -- the register address followed by all seven
+ * BCD bytes in one burst transaction -- and folds it straight into the
+ * cache so the new time is known-good immediately, without waiting for the
+ * next refresh_rtc() cycle. The only caller is an incoming TIME_SYNC
+ * downlink; see service_station_link()'s STATION_MSG_TIME_SYNC case. */
+static bool set_rtc(uint32_t epoch)
+{
+    if (!rtc_present) {
+        return false;
+    }
+
+    pcf8523_regs_t regs;
+    if (!pcf8523_epoch_to_regs(epoch, &regs)) {
+        ESP_LOGW(TAG, "RTC: TIME_SYNC epoch %" PRIu32 " is outside what this chip can store", epoch);
+        return false;
+    }
+
+    uint8_t buf[1 + sizeof(regs)];
+    buf[0] = PCF8523_REG_SECONDS;
+    memcpy(&buf[1], &regs, sizeof(regs));
+    if (i2c_master_transmit(rtc_dev, buf, sizeof(buf), RTC_I2C_TIMEOUT_MS) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC: TIME_SYNC write failed");
+        return false;
+    }
+
+    clock_epoch_at_refresh = epoch;
+    clock_refreshed_at_us = esp_timer_get_time();
+    clock_source = NODE_CLOCK_SOURCE_RTC;
+    ESP_LOGI(TAG, "RTC: set from TIME_SYNC, epoch %" PRIu32, epoch);
+    return true;
+}
+
 static void send_heartbeat(void)
 {
+    uint32_t epoch = 0;
+    bool clock_trustworthy = current_epoch(&epoch);
+
     const station_heartbeat_t hb = {
         .state = node_state.state,
         .battery_mv = 0,           /* no sensing hardware yet -- the station
                                      * renders this as "sin dato", which is
                                      * the honest read of a node that cannot
                                      * measure its own pack. */
-        .clock_epoch = 0,          /* clock_source below says so already */
-        .clock_source = STATION_CLOCK_UNSET, /* no RTC read on this board yet */
+        .clock_epoch = clock_trustworthy ? epoch : 0,
+        .clock_source = clock_trustworthy ? STATION_CLOCK_RTC : STATION_CLOCK_UNSET,
         .targets_version = 0,      /* SET_TARGETS is a later slice */
         .reads_today = reads_today,
-        .last_read_epoch = 0,      /* clock is unset: cannot honestly time a read */
+        /* last_read_epoch is reported as-is: 0 until a tag was read while
+         * the clock was trustworthy, and whatever epoch that read actually
+         * happened at from then on -- never "now", and never invented. */
+        .last_read_epoch = last_read_epoch,
     };
 
     uint8_t payload[STATION_HEARTBEAT_PAYLOAD_BYTES];
@@ -302,6 +491,9 @@ static void maybe_send_heartbeat(void)
         return;
     }
     last_heartbeat_us = now;
+    /* Once per period, not once per loop pass: see refresh_rtc()'s own
+     * comment on keeping I2C traffic off the tag -> fire critical path. */
+    refresh_rtc();
     send_heartbeat();
 }
 
@@ -314,7 +506,13 @@ static void send_captured(const uint8_t tag[RFID_TAG_BYTES])
 {
     station_captured_t cap;
     memcpy(cap.tag, tag, RFID_TAG_BYTES);
-    cap.epoch = 0; /* clock is unset, same reasoning as HEARTBEAT above */
+    /* Honest the same way HEARTBEAT is: 0 while the clock is unset, a real
+     * epoch once the RTC is trustworthy -- never dressed up either way.
+     * This is a scientific record; see this file's own header comment on
+     * why fabricating a timestamp here was never acceptable. */
+    uint32_t epoch = 0;
+    (void)current_epoch(&epoch);
+    cap.epoch = epoch;
     cap.state_after = node_state.state;
 
     uint8_t payload[STATION_CAPTURED_PAYLOAD_BYTES];
@@ -603,10 +801,9 @@ static void service_station_link(void)
         if (frame.msg_type == STATION_MSG_ARM) {
             station_arm_t arm;
             if (station_decode_arm(frame.payload, frame.payload_len, &arm)) {
-                /* expires_epoch is ignored: TIME_SYNC is out of scope, so
-                 * this node has no clock to expire against yet -- moot
-                 * anyway, since ARM no longer arms anything remotely (see
-                 * below). */
+                /* expires_epoch is ignored: moot, since ARM no longer arms
+                 * anything remotely (see below) regardless of whether this
+                 * node's clock is trustworthy enough to expire it against. */
                 (void)arm;
                 /* ARM can no longer arm anything: see this file's own
                  * header comment -- the servo only winds because a person
@@ -633,6 +830,17 @@ static void service_station_link(void)
                  * own to fake standing down with -- see this file's own
                  * header comment. */
                 forward_disarm_to_release();
+            }
+        } else if (frame.msg_type == STATION_MSG_TIME_SYNC) {
+            station_time_sync_t sync;
+            if (station_decode_time_sync(frame.payload, frame.payload_len, &sync)) {
+                /* The station only ever sends this while its own clock is
+                 * trustworthy (clock_trust.py's may_distribute_time() gate,
+                 * checked at the moment of sending -- design.md section 5).
+                 * set_rtc() still runs pcf8523_epoch_to_regs()'s own range
+                 * check, so a malformed or out-of-range epoch is refused
+                 * rather than partially written. */
+                (void)set_rtc(sync.epoch);
             }
         }
     }
@@ -1031,6 +1239,7 @@ void reader_main(void)
     watch_reader_led();
     status_led_gpio_init();
     reader_uart_init();
+    rtc_i2c_init();
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
     discover_release();
@@ -1098,6 +1307,13 @@ void reader_main(void)
                 tag_seen_us = esp_timer_get_time();
                 log_tag(tag, ++tags);
                 reads_today++;
+                /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
+                 * own comment for why this is safe on the tag -> fire path
+                 * that ask_the_release_to_fire() below is about to run.
+                 * Leaves last_read_epoch untouched while the clock is
+                 * unset, which is exactly the desired "still honestly 0,
+                 * or still whatever the last trustworthy read was". */
+                (void)current_epoch(&last_read_epoch);
 
                 /* The gate this whole protocol slice exists for: a disarmed
                  * trap that reads a target tag does not fire. Matching the

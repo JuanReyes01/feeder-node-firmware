@@ -40,7 +40,13 @@
  *     a capture -- rather than this file merely flipping a local bit while
  *     a wound servo keeps stalling against its stop.
  *
- * Not here yet: the SD record and SET_TARGETS (a real target list).
+ * Not here yet: SET_TARGETS (a real target list) and VISIT, the collapsed
+ * station-facing summary docs/design.md 3.3 describes -- "a feeding animal
+ * produces dozens of reads per visit; the node collapses them into one
+ * visit event". This change is the other half of that same design rule: the
+ * raw record underneath it, one line per read, on the reader's own SD card.
+ * See sd_card_init() below and components/sd_record's own header comment
+ * for the format and the argument for it.
  *
  * This change adds the reader's real clock: an Adalogger FeatherWing
  * (PCF8523 RTC over I2C) on SDA/SCL. HEARTBEAT's clock_epoch/clock_source
@@ -50,7 +56,10 @@
  * reports clock_source = unset rather than dressing up its 2000-01-01
  * default as a real timestamp. See refresh_rtc()/current_epoch()/set_rtc()
  * below for the I2C half; the BCD conversion and the plausibility rule
- * themselves are components/pcf8523, host-tested on their own.
+ * themselves are components/pcf8523, host-tested on their own. The SD
+ * record uses this same clock, and is honest about it in exactly the same
+ * way: a read taken before the RTC is trustworthy is marked unset on the
+ * card, never given a plausible-looking epoch.
  *
  * The RFID module is never commanded. It pushes a frame whenever it reads a
  * tag, so that path only ever receives. See components/rfid_frame for the
@@ -61,12 +70,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/sdspi_host.h"
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -76,6 +88,7 @@
 #include "peer_liveness.h"
 #include "pending_capture.h"
 #include "rfid_frame.h"
+#include "sd_record.h"
 #include "station_proto.h"
 #include "status_led.h"
 #include "trap_cycle.h"
@@ -538,6 +551,175 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
         return; /* cannot happen while every caller respects FAULT_DETAIL_MAX */
     }
     send_station_frame(STATION_MSG_FAULT, payload, (uint8_t)len);
+}
+
+/* microSD over SPI (Adalogger FeatherWing): this reader's own raw record,
+ * one line per tag read -- target or not -- independent of and underneath
+ * the collapsed VISIT summary the radio will eventually carry. See this
+ * file's own header comment and docs/design.md 3.3 ("the raw record stays
+ * on the SD card, which remains the source of truth").
+ *
+ * SCK/MISO/MOSI are the ESP32's default SPI2_HOST pins (SDSPI_DEFAULT_HOST
+ * on this target); CS is GPIO33, this change's own wiring table -- freed
+ * for exactly this purpose when the reader board's orphaned reset button
+ * was removed (git log 4a41ea9, and station_node_state_reset()'s own doc
+ * comment in station_proto.h: "removed to free GPIO33 for the Adalogger
+ * FeatherWing's SD card"). Pins overridable from the build the same way
+ * every other pin in this file is.
+ *
+ * The line format -- "tag,epoch_utc,clock_trusted\n" -- is
+ * components/sd_record's job, host-tested on its own; see that header for
+ * the CSV columns and the argument for each one. This section is only the
+ * bus, the mount, and the file.
+ *
+ * ---- Where the write sits, and why -------------------------------------
+ *
+ * "An SD write must never block the trigger path" is this feature's one
+ * hard rule. sd_record_append() is called from the tag-read loop below, but
+ * strictly AFTER ask_the_release_to_fire() has already run for that same
+ * read -- never before it, never interleaved with it. FIRE is an ESP-NOW
+ * send, microseconds; fopen/fwrite/fsync on a card that is slow, absent, or
+ * wedged carries no such bound, and this codebase has already found what an
+ * unbounded write on a shared path costs: the station hung once because
+ * gateway.write_frame() blocked on a serial.Serial with no write timeout
+ * while holding a lock, starving everything behind it
+ * (feeder-field-station's serial_gateway.py, write_frame()'s own comment).
+ * Putting the SD write after the fire decision rather than before or beside
+ * it means a card that blocks forever cannot delay the one action that has
+ * to happen while the animal is still in position.
+ *
+ * ---- What happens when the card stops answering mid-write --------------
+ *
+ * A single failed write -- fopen, fwrite, fflush or fsync, any of them --
+ * degrades the way rtc_present already does: sd_present latches false, one
+ * FAULT is sent (STATION_FAULT_SD_FAILURE), and every following tag read
+ * stops trying to write at all. Retrying a failing write on every single
+ * read -- and one visit is dozens of reads -- is the exact failure shape
+ * this codebase already fixed once, for a different channel: a refused
+ * command retried forever starves whatever it is blocking. Degrade once,
+ * stay degraded, say so once.
+ *
+ * What this does NOT solve: FatFS here runs synchronously on the reader's
+ * one task, so a card that wedges the SPI bus itself -- stops answering
+ * entirely, rather than returning a clean error -- can still stall this
+ * task for as long as the SPI driver's own transaction timeout allows,
+ * which would delay the *next* tag's fire decision even though it never
+ * touches the current one. A card failing that way is a genuine hardware
+ * fault this firmware cannot fully route around without moving the write to
+ * its own task behind a queue; that is real hardening left for if a card
+ * actually fails like that in the field, not built speculatively now. */
+#ifndef SD_SCK_GPIO
+#define SD_SCK_GPIO  18
+#endif
+#ifndef SD_MISO_GPIO
+#define SD_MISO_GPIO 19
+#endif
+#ifndef SD_MOSI_GPIO
+#define SD_MOSI_GPIO 23
+#endif
+#ifndef SD_CS_GPIO
+#define SD_CS_GPIO   33
+#endif
+
+/* One file, forever -- not one per day, not one per boot. Argued in full:
+ *   - Naming a file by calendar day needs a trustworthy clock to compute
+ *     that day, and this whole feature's reason for existing is that the
+ *     clock can be honestly unset for as long as the station takes to send
+ *     its first TIME_SYNC. Naming the file off a clock that might not exist
+ *     yet would be this format's own epoch/trust problem, one layer up.
+ *   - Naming a file per boot (or per reboot count) multiplies files on
+ *     exactly the hardware this runs on: a battery/solar node that browns
+ *     out and reboots repeatedly would fragment one deployment's record
+ *     across many small files for no reason a person collecting the card
+ *     would want.
+ *   - A single ever-appended file needs nothing from the clock to be named,
+ *     survives every reboot by simply being reopened in append mode, and
+ *     matches design.md 3.3's own framing: nothing is ever rotated out from
+ *     under a card still recording in the field. The person who eventually
+ *     walks out to collect it (docs/design.md 1.1) takes the one file that
+ *     is there; there is never a question of which files are new.
+ *   - The header line is written exactly once, only when the file does not
+ *     already exist -- so restarting a node whose card already has data on
+ *     it never duplicates the header partway through. */
+#define SD_MOUNT_POINT "/sdcard"
+#define SD_RECORD_PATH SD_MOUNT_POINT "/tag_reads.csv"
+
+static sdmmc_card_t *sd_card = NULL;
+static FILE *sd_file = NULL;
+static bool sd_present = false;
+
+/* Mounts the card and opens the record file for appending. Any failure here
+ * -- the SPI bus, the mount itself, or opening the file -- leaves sd_present
+ * false and every tag read from here on is simply not written to the card,
+ * the same "no sensing hardware" degradation this file's RTC and battery
+ * reporting already use. A board with no card in the socket, or a card that
+ * has failed outright, must not crash: it must keep reading tags and firing
+ * the trap, and say honestly (STATION_FAULT_SD_FAILURE, from
+ * sd_record_append() the first time a write is actually attempted and
+ * fails) that it is not logging them. */
+static void sd_card_init(void)
+{
+    const spi_bus_config_t bus_config = {
+        .mosi_io_num = SD_MOSI_GPIO,
+        .miso_io_num = SD_MISO_GPIO,
+        .sclk_io_num = SD_SCK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        /* One line at a time (SD_RECORD_LINE_MAX bytes) -- nowhere near
+         * this limit; generous rather than tight, the same style
+         * FAULT_DETAIL_MAX uses elsewhere in this file. */
+        .max_transfer_sz = 4000,
+    };
+    if (spi_bus_initialize(SDSPI_DEFAULT_HOST, &bus_config, SDSPI_DEFAULT_DMA) != ESP_OK) {
+        ESP_LOGW(TAG, "SD: could not initialise the SPI bus -- raw record stays absent");
+        return;
+    }
+
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot_config.host_id = host.slot;
+    slot_config.gpio_cs = SD_CS_GPIO;
+
+    const esp_vfs_fat_mount_config_t mount_config = {
+        /* A card this firmware formats on its own is a card that can
+         * silently discard whatever was already on it -- never do that
+         * unattended. An unformatted or corrupt card simply fails to mount,
+         * same as an absent one. */
+        .format_if_mount_failed = false,
+        /* Only ever the one record file, held open for the whole session --
+         * see sd_record_append()'s own comment on why it stays open rather
+         * than reopening per line. */
+        .max_files = 1,
+        /* 0: match the card's own sector size rather than guessing one. */
+        .allocation_unit_size = 0,
+    };
+
+    esp_err_t err = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &sd_card);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD: no card mounted at %s (%s) -- raw record stays absent",
+                 SD_MOUNT_POINT, esp_err_to_name(err));
+        return;
+    }
+
+    /* Checked before opening, because fopen(..., "a") itself would create
+     * the file -- by the time it returns it is too late to ask whether this
+     * boot found the file already there. Written once, only for a file that
+     * did not exist yet -- see this section's own comment on the single
+     * ever-growing file. */
+    bool is_new_file = access(SD_RECORD_PATH, F_OK) != 0;
+    sd_file = fopen(SD_RECORD_PATH, "a");
+    if (sd_file == NULL) {
+        ESP_LOGW(TAG, "SD: card mounted but %s would not open -- raw record stays absent",
+                 SD_RECORD_PATH);
+        return;
+    }
+    if (is_new_file) {
+        fwrite(SD_RECORD_HEADER, 1, sizeof(SD_RECORD_HEADER) - 1, sd_file);
+        fflush(sd_file);
+    }
+
+    sd_present = true;
+    ESP_LOGI(TAG, "SD: card mounted, appending to %s", SD_RECORD_PATH);
 }
 
 /* RELEASE_STATE's payload width, this firmware's own choice: messages.md
@@ -1240,6 +1422,7 @@ void reader_main(void)
     status_led_gpio_init();
     reader_uart_init();
     rtc_i2c_init();
+    sd_card_init();
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
     discover_release();

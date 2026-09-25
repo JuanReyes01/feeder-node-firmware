@@ -45,8 +45,8 @@
  * produces dozens of reads per visit; the node collapses them into one
  * visit event". This change is the other half of that same design rule: the
  * raw record underneath it, one line per read, on the reader's own SD card.
- * See sd_card_init() below and components/sd_record's own header comment
- * for the format and the argument for it.
+ * See sd_card_init()/sd_record_append() below and components/sd_record's
+ * own header comment for the format and the argument for it.
  *
  * This change adds the reader's real clock: an Adalogger FeatherWing
  * (PCF8523 RTC over I2C) on SDA/SCL. HEARTBEAT's clock_epoch/clock_source
@@ -720,6 +720,53 @@ static void sd_card_init(void)
 
     sd_present = true;
     ESP_LOGI(TAG, "SD: card mounted, appending to %s", SD_RECORD_PATH);
+}
+
+/* Appends one line for one tag read -- every read the module reports, not
+ * only target matches; see components/sd_record's own header comment for
+ * why. Called from the tag-read loop below, always after
+ * ask_the_release_to_fire() has already run for that same read -- see this
+ * section's header comment for the argument that ordering makes.
+ *
+ * epoch_utc/clock_trusted are passed through to sd_record_format_line()
+ * verbatim: that function, not this one, is what decides whether the epoch
+ * is honest to write. */
+static void sd_record_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_utc, bool clock_trusted)
+{
+    if (!sd_present) {
+        return;
+    }
+
+    char line[SD_RECORD_LINE_MAX];
+    size_t len = sd_record_format_line(tag, epoch_utc, clock_trusted, line, sizeof(line));
+    if (len == 0) {
+        return; /* cannot happen: SD_RECORD_LINE_MAX is sized for this format's exact worst case -- see sd_record.h. */
+    }
+
+    /* Flushed and synced on every single line, never buffered across many:
+     * docs/design.md 4.2, "Flush every reading to the SD card rather than
+     * buffering in RAM, and treat a failed write as a Fault." FatFS is not a
+     * journaled filesystem, so the one guarantee actually available is that
+     * a power cut can only ever cost the write in flight, never one that
+     * already reached this point -- and that guarantee only holds if this
+     * line's bytes are pushed all the way to the card before the next one is
+     * even attempted. fflush() alone is not enough for that: it only empties
+     * stdio's own buffer into the VFS layer. fsync() is what actually pushes
+     * FatFS's directory entry and cluster chain to the card, which is the
+     * half of the promise that matters here. */
+    if (fwrite(line, 1, len, sd_file) != len || fflush(sd_file) != 0 || fsync(fileno(sd_file)) != 0) {
+        /* Degrade once, stay degraded, say so once -- see this section's
+         * header comment for why retrying this same write on every future
+         * read is exactly the failure shape this codebase already fixed for
+         * a different channel. fclose() here is best-effort cleanup on a
+         * file already in an unknown state, not a second chance: sd_present
+         * staying false is what actually stops the retries. */
+        ESP_LOGW(TAG, "SD: write failed -- raw record stops here for this boot");
+        fclose(sd_file);
+        sd_file = NULL;
+        sd_present = false;
+        send_fault(STATION_FAULT_SD_FAILURE, NULL, 0);
+    }
 }
 
 /* RELEASE_STATE's payload width, this firmware's own choice: messages.md
@@ -1493,10 +1540,20 @@ void reader_main(void)
                 /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
                  * own comment for why this is safe on the tag -> fire path
                  * that ask_the_release_to_fire() below is about to run.
-                 * Leaves last_read_epoch untouched while the clock is
-                 * unset, which is exactly the desired "still honestly 0,
-                 * or still whatever the last trustworthy read was". */
-                (void)current_epoch(&last_read_epoch);
+                 * last_read_epoch itself is left untouched while the clock
+                 * is unset, which is exactly the desired "still honestly 0,
+                 * or still whatever the last trustworthy read was" for
+                 * HEARTBEAT's own field; read_epoch/read_epoch_trustworthy
+                 * below are this same call's result kept for the SD record,
+                 * which -- unlike last_read_epoch -- must never carry a
+                 * stale trustworthy epoch forward into an untrustworthy
+                 * read: sd_record_append() below always gets this read's own
+                 * trust state, never a leftover one. */
+                uint32_t read_epoch = 0;
+                bool read_epoch_trustworthy = current_epoch(&read_epoch);
+                if (read_epoch_trustworthy) {
+                    last_read_epoch = read_epoch;
+                }
 
                 /* The gate this whole protocol slice exists for: a disarmed
                  * trap that reads a target tag does not fire. Matching the
@@ -1515,6 +1572,13 @@ void reader_main(void)
                      * bug this fix closes. */
                     ask_the_release_to_fire(tag);
                 }
+
+                /* Always last for this read, strictly after the fire
+                 * decision above -- every read the module reports gets a
+                 * line, target or not, armed or not, but never at the cost
+                 * of delaying FIRE. See sd_record_append()'s own section
+                 * header comment for the full argument. */
+                sd_record_append(tag, read_epoch, read_epoch_trustworthy);
             }
         }
     }

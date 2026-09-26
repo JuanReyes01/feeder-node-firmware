@@ -55,7 +55,27 @@ typedef struct {
     int64_t  received_us;
 } trigger_link_rx_t;
 
-esp_err_t trigger_link_init(uint16_t node_id);
+/* before_wifi_init, if not NULL, runs after esp_netif_init()/
+ * esp_event_loop_create_default() but before esp_wifi_init() -- the exact
+ * window ESP-IDF's own Wi-Fi station example (examples/wifi/getting_started/
+ * station) calls esp_netif_create_default_wifi_sta() in, and the only
+ * window that works: esp_wifi_start() (called later in this same function)
+ * fires WIFI_EVENT_STA_START exactly once, and esp_netif_create_default_wifi_sta()'s
+ * own default handler for that event (wifi_default_action_sta_start(), in
+ * ESP-IDF's wifi_default.c) is what actually brings the lwIP side of the
+ * netif up (esp_netif_start() -> esp_netif_lwip_add(), and the sanity check
+ * in esp_netif_config_sanity_check() that would otherwise catch a
+ * misconfigured one loudly, at boot, instead of on the first received
+ * packet). Register that handler AFTER the one-shot event that would have
+ * triggered it has already fired, and it never runs at all -- exactly the
+ * bug this parameter exists to make impossible to reintroduce by accident.
+ *
+ * Pass NULL for anything that only ever needs ESP-NOW (apps/release,
+ * always; the default USB-serial apps/reader build): trigger_link itself
+ * has no opinion on IP and stays transport-agnostic either way. A reader
+ * built with STATION_LINK_WIFI passes a hook that calls
+ * esp_netif_create_default_wifi_sta() here. */
+esp_err_t trigger_link_init(uint16_t node_id, void (*before_wifi_init)(void));
 
 /* Our own MAC, which is what the other device pairs with. */
 void trigger_link_own_mac(uint8_t out[TRIGGER_LINK_MAC_BYTES]);

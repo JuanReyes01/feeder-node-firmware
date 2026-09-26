@@ -652,6 +652,17 @@ static void station_link_task(void *arg)
 
         station_link_state_note_connecting(&station_link);
 
+        /* This is the survivable answer to a DHCP client that never gets an
+         * address at all -- a genuinely flaky AP, an exhausted lease pool,
+         * anything short of the netif-attach ordering bug this file's own
+         * station_wifi_create_netif() comment documents (which crashed
+         * before this wait was ever reached, and is a different failure).
+         * No association-succeeded/GOT-IP-never-arrives case here waits
+         * forever or spins: 15 s times out, the attempt is marked failed,
+         * and station_link_state's own backoff (host-tested,
+         * components/station_link_state) decides when to try again --
+         * never faster than "must not spin on a network that is not
+         * there" allows. */
         EventBits_t bits = xEventGroupGetBits(station_wifi_events);
         if (!(bits & STATION_WIFI_GOT_IP_BIT)) {
             esp_wifi_connect(); /* ESP_ERR_WIFI_CONN if one is already in flight -- harmless, ignored */
@@ -705,25 +716,55 @@ static void station_link_task(void *arg)
     }
 }
 
-/* Wi-Fi STA association config and the station link's background task.
- * Called after trigger_link_init() -- see this file's own reader_main() for
- * why: trigger_link_init() is what already brought up esp_wifi/esp_netif/
- * esp_event and put the radio in STA mode; this only adds this node's own
- * AP credentials and a second consumer (this station link) of the same
- * Wi-Fi driver instance ESP-NOW already shares. */
-static void station_wifi_init(void)
+/* trigger_link_init()'s before_wifi_init hook (see its own header comment
+ * for exactly why this exact window, and what goes wrong otherwise): this
+ * is the fix for a real crash, reproduced on hardware, that this comment's
+ * own bug report is worth restating for the next person tempted to move
+ * this call "later, once the rest of the station link is set up" the way
+ * a first version of this file did.
+ *
+ * Calling esp_netif_create_default_wifi_sta() after esp_wifi_start() lets
+ * association and even esp_netif_dhcpc_start() run (logged as "dhcp client
+ * start failed" -- a real, survivable ESP_LOGE, not itself the crash) but
+ * silently skips esp_netif_action_start() -- the handler ESP-IDF's own
+ * wifi_default.c registers for WIFI_EVENT_STA_START, which is exactly what
+ * calls esp_netif_lwip_add() and the sanity check
+ * (esp_netif_config_sanity_check()) that would otherwise catch a
+ * misconfigured netif loudly, at boot, instead of on the first packet the
+ * radio receives. WIFI_EVENT_STA_START only ever fires once, at
+ * esp_wifi_start() -- register the handler after it already fired, and it
+ * never runs at all. The observed failure: association succeeds, DHCP
+ * logs a (recoverable) error, and the next received frame calls through
+ * esp_netif->lwip_input_fn while it is still NULL --
+ * Guru Meditation Error, InstrFetchProhibited, PC 0x00000000. Confirmed via
+ * xtensa-esp32-elf-addr2line against the exact crashing firmware.elf:
+ * esp_netif_receive() (esp_netif_lwip.c:1463), called from
+ * wifi_sta_receive() (wifi_netif.c) -- the netif's own receive path, not
+ * this file's code. */
+static void station_wifi_create_netif(void)
 {
-    station_link_state_init(&station_link);
-    station_rx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_rx_item_t));
-    station_tx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_tx_item_t));
-    station_wifi_events = xEventGroupCreate();
-
     /* Returns the created netif itself, not an esp_err_t -- NULL only on an
      * already-created default STA netif or allocation failure, neither of
      * which should ever happen at this one call site. */
     if (esp_netif_create_default_wifi_sta() == NULL) {
         ESP_ERROR_CHECK(ESP_FAIL);
     }
+}
+
+/* Wi-Fi STA association config and the station link's background task.
+ * Called after trigger_link_init() -- see this file's own reader_main() for
+ * why: trigger_link_init() is what already brought up esp_wifi/esp_netif/
+ * esp_event, created and attached the default STA netif (via the
+ * before_wifi_init hook -- station_wifi_create_netif() above -- passed into
+ * that same call), and put the radio in STA mode. This only adds this
+ * node's own AP credentials and a second consumer (this station link) of
+ * the same Wi-Fi driver instance ESP-NOW already shares. */
+static void station_wifi_init(void)
+{
+    station_link_state_init(&station_link);
+    station_rx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_rx_item_t));
+    station_tx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_tx_item_t));
+    station_wifi_events = xEventGroupCreate();
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                          &station_wifi_event_handler, NULL, NULL));
@@ -2116,7 +2157,11 @@ void reader_main(void)
     rtc_i2c_init();
     sd_card_init();
 
-    ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
+#if defined(STATION_LINK_WIFI) && !defined(READER_DIAG)
+    ESP_ERROR_CHECK(trigger_link_init(NODE_ID, station_wifi_create_netif));
+#else
+    ESP_ERROR_CHECK(trigger_link_init(NODE_ID, NULL));
+#endif
     /* NVS is only guaranteed initialised after trigger_link_init() above
      * (its own nvs_flash_init() call) -- restoring the target list any
      * earlier would read from a partition that may not have been brought

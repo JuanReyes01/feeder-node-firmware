@@ -39,7 +39,7 @@ static void on_receive(const esp_now_recv_info_t *info, const uint8_t *data, int
     xQueueSend(rx_queue, &rx, 0);
 }
 
-esp_err_t trigger_link_init(uint16_t node_id)
+esp_err_t trigger_link_init(uint16_t node_id, void (*before_wifi_init)(void))
 {
     own_node_id = node_id;
 
@@ -57,6 +57,13 @@ esp_err_t trigger_link_init(uint16_t node_id)
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    /* Must run here, never later: see this function's own header comment
+     * (trigger_link.h) for exactly which one-shot event this window exists
+     * to not miss. */
+    if (before_wifi_init != NULL) {
+        before_wifi_init();
+    }
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));

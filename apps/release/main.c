@@ -323,7 +323,9 @@ void release_main(void)
     ESP_LOGI(TAG, "selftest done -- if the arm never moved, the fault is here");
 #endif
 
-    ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
+    /* NULL: this board never carries an IP, only ESP-NOW -- see
+     * trigger_link_init()'s own header comment for what the hook is for. */
+    ESP_ERROR_CHECK(trigger_link_init(NODE_ID, NULL));
     peer_liveness_init(&reader_liveness);
 
     for (;;) {

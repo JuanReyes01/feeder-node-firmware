@@ -1,8 +1,15 @@
 /* Device 1 — reader, phases P1 + P2.
  *
- * Reads the RFID module and, when a tag matching the (temporary, hardcoded)
- * target passes while the trap is armed, asks its paired release to fire.
- * A capture is reported to the station only once the release confirms it
+ * Reads the RFID module and, when a tag on the node's own target list
+ * passes while the trap is armed, asks its paired release to fire. That
+ * list is not compiled in: it arrives over SET_TARGETS (0x83), is
+ * reassembled and held by components/target_list (host-tested on its own),
+ * and survives a reboot in NVS -- see restore_targets_from_nvs()/
+ * persist_targets_after_set_targets() below, and target_list.h's own header
+ * comment for why NVS, not RAM-only, was the right call: a node that
+ * reboots in the field and cannot reach the station must report the list it
+ * genuinely holds, never a version it has silently lost. A capture is
+ * reported to the station only once the release confirms it
  * fired (components/pending_capture) -- not the instant FIRE is sent, which
  * this bench's own P0 bring-up found reported captures for a servo that
  * never moved. An unconfirmed fire is reported as a FAULT instead
@@ -40,13 +47,13 @@
  *     a capture -- rather than this file merely flipping a local bit while
  *     a wound servo keeps stalling against its stop.
  *
- * Not here yet: SET_TARGETS (a real target list) and VISIT, the collapsed
- * station-facing summary docs/design.md 3.3 describes -- "a feeding animal
- * produces dozens of reads per visit; the node collapses them into one
- * visit event". This change is the other half of that same design rule: the
- * raw record underneath it, one line per read, on the reader's own SD card.
- * See sd_card_init()/sd_record_append() below and components/sd_record's
- * own header comment for the format and the argument for it.
+ * Not here yet: VISIT, the collapsed station-facing summary docs/design.md
+ * 3.3 describes -- "a feeding animal produces dozens of reads per visit; the
+ * node collapses them into one visit event". This change is the other half
+ * of that same design rule: the raw record underneath it, one line per
+ * read, on the reader's own SD card. See sd_card_init()/sd_record_append()
+ * below and components/sd_record's own header comment for the format and
+ * the argument for it.
  *
  * This change adds the reader's real clock: an Adalogger FeatherWing
  * (PCF8523 RTC over I2C) on SDA/SCL. HEARTBEAT's clock_epoch/clock_source
@@ -82,6 +89,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "nvs.h"
+
 #include "cobs.h"
 #include "link_frame.h"
 #include "pcf8523.h"
@@ -92,6 +101,7 @@
 #include "sd_record.h"
 #include "station_proto.h"
 #include "status_led.h"
+#include "target_list.h"
 #include "trap_cycle.h"
 #include "trigger_link.h"
 
@@ -119,7 +129,7 @@ static int64_t last_fire_us = 0;
 static pending_capture_t capture;
 
 /* Every tag this reader reads, batched for the READS (0x06) uplink -- not
- * only the ones matching TARGET_TAG, closing the gap messages.md's own note
+ * only the ones on the target list, closing the gap messages.md's own note
  * on this message names directly: before this change, the uplink only ever
  * mentioned a tag when it fired (send_captured() below). See
  * components/reads_batch's own header comment for the flush rule (17 reads
@@ -136,12 +146,116 @@ static reads_batch_t reads_batch;
  * uplink balloon past what messages.md's 200-byte payload limit allows. */
 #define FAULT_DETAIL_MAX 32
 
-/* TEMPORARY: stands in for SET_TARGETS (0x83), which is a later protocol
- * slice (docs/protocol/messages.md) -- a real target list is not built here.
- * This is the actual tag read on the bench during P0 bring-up
- * (docs/hardware/wiring.md), reused so this build can be demoed with a tag
- * already in hand rather than an arbitrary made-up one. */
-static const uint8_t TARGET_TAG[RFID_TAG_BYTES] = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06};
+/* The node's own target list: reassembled from SET_TARGETS (0x83) downlink
+ * parts by components/target_list, host-tested on its own -- see that
+ * file's header comment for the reassembly rules (a part twice, a part
+ * never arriving, a new version preempting an old reassembly, a
+ * deliberately empty list, a list too long to hold) and for why the
+ * committed half of this struct is persisted to NVS rather than kept in RAM
+ * alone. This is the replacement for the old, compiled-in TARGET_TAG: every
+ * call site that used to compare against that constant now asks
+ * target_list_contains(&targets, tag) instead. */
+static target_list_t targets;
+
+/* NVS: one namespace, one key, holding exactly target_list_serialize()'s own
+ * output -- version(2) + count(2) + tag[7] * count. Chosen names are
+ * arbitrary; nothing else in this firmware reads or writes this namespace,
+ * so there is no collision to guard against, unlike trigger_link.c's own
+ * NVS use (Wi-Fi/ESP-NOW's, entirely separate). */
+#define TARGETS_NVS_NAMESPACE "targets"
+#define TARGETS_NVS_KEY       "list"
+
+/* Restores the committed target list this node held before its last
+ * reboot, if any. Called once, after trigger_link_init() has already run
+ * nvs_flash_init() (this function does not initialise NVS itself -- it only
+ * reads from a partition something else already brought up). A node that
+ * has never received SET_TARGETS, or whose NVS entry does not exist yet
+ * (ESP_ERR_NVS_NOT_FOUND), is left at target_list_init()'s own honest
+ * "nothing yet" state (version 0) -- not an error, just this node's real
+ * starting condition. A blob that exists but fails
+ * target_list_deserialize()'s own length/count checks (a corrupt or
+ * torn write) is treated the same way, for the same reason
+ * target_list_deserialize() itself falls back to "no list" rather than a
+ * partial guess: an honest "I do not have a list" beats a silently wrong
+ * one. */
+static void restore_targets_from_nvs(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(TARGETS_NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGI(TAG, "targets: no NVS entry yet (%s), starting with no list",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    size_t len = 0;
+    err = nvs_get_blob(handle, TARGETS_NVS_KEY, NULL, &len);
+    if (err != ESP_OK || len == 0) {
+        ESP_LOGI(TAG, "targets: NVS read failed (%s), starting with no list",
+                 esp_err_to_name(err));
+        nvs_close(handle);
+        return;
+    }
+
+    uint8_t blob[4 + TARGET_LIST_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    if (len > sizeof(blob)) {
+        ESP_LOGW(TAG, "targets: stored blob (%u bytes) is larger than this build can hold, ignoring it",
+                 (unsigned)len);
+        nvs_close(handle);
+        return;
+    }
+    err = nvs_get_blob(handle, TARGETS_NVS_KEY, blob, &len);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "targets: NVS read failed on the second pass (%s), starting with no list",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    if (target_list_deserialize(&targets, blob, len)) {
+        ESP_LOGI(TAG, "targets: restored version %u, %u tags, from NVS",
+                 (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets));
+    } else {
+        ESP_LOGW(TAG, "targets: stored blob did not pass its own checks, starting with no list");
+    }
+}
+
+/* Persists the committed target list -- called exactly once, right after
+ * target_list_apply_part() returns TARGET_LIST_PART_COMPLETED, in the same
+ * scope, before anything else can reboot the board out from under an
+ * applied-but-unsaved list. Failure is logged, not fatal: the list is still
+ * correctly applied in RAM for this session (target_list_contains() already
+ * reflects it), and a reboot before the next successful persist would only
+ * cost this one edit, reported honestly by targets_version reverting to
+ * whatever NVS still holds -- never a silently wrong list. */
+static void persist_targets_after_set_targets(void)
+{
+    uint8_t blob[4 + TARGET_LIST_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    size_t len = target_list_serialize(&targets, blob, sizeof(blob));
+    if (len == 0) {
+        ESP_LOGW(TAG, "targets: serialize failed, NVS not updated");
+        return;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(TARGETS_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "targets: NVS open for write failed (%s)", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_blob(handle, TARGETS_NVS_KEY, blob, len);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "targets: NVS write failed (%s) -- version %u is applied in RAM but not yet durable",
+                 esp_err_to_name(err), (unsigned)target_list_version(&targets));
+    } else {
+        ESP_LOGI(TAG, "targets: version %u, %u tags, persisted to NVS",
+                 (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets));
+    }
+}
 
 static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
@@ -495,7 +609,12 @@ static void send_heartbeat(void)
                                      * measure its own pack. */
         .clock_epoch = clock_trustworthy ? epoch : 0,
         .clock_source = clock_trustworthy ? STATION_CLOCK_RTC : STATION_CLOCK_UNSET,
-        .targets_version = 0,      /* SET_TARGETS is a later slice */
+        /* The version genuinely COMMITTED, never one still being
+         * reassembled -- see target_list_version()'s own doc comment and
+         * messages.md's reliability rule this exists to honour: "an edit
+         * that has not been delivered is visible in the UI as a pending
+         * change, never silently assumed." */
+        .targets_version = target_list_version(&targets),
         .reads_today = reads_today,
         /* last_read_epoch is reported as-is: 0 until a tag was read while
          * the clock was trustworthy, and whatever epoch that read actually
@@ -1100,9 +1219,9 @@ static void forward_disarm_to_release(void)
 }
 
 /* Drains whatever the station has sent, with no wait, from the loop -- same
- * shape as service_the_link() above. ARM/DISARM are the only downlink types
- * this slice understands; everything else (ACK included) is dropped
- * silently, as scoped. */
+ * shape as service_the_link() above. ARM/DISARM/SET_TARGETS/TIME_SYNC are
+ * the downlink types this slice understands; everything else (ACK included)
+ * is dropped silently, as scoped. */
 static void service_station_link(void)
 {
     uint8_t chunk[STATION_RX_CHUNK];
@@ -1158,6 +1277,44 @@ static void service_station_link(void)
                  * own to fake standing down with -- see this file's own
                  * header comment. */
                 forward_disarm_to_release();
+            }
+        } else if (frame.msg_type == STATION_MSG_SET_TARGETS) {
+            station_set_targets_t part;
+            if (station_decode_set_targets(frame.payload, frame.payload_len, &part)) {
+                /* messages.md's open question 2, answered 2026-09-26: the
+                 * target list is shared by the whole network, so this frame
+                 * may arrive addressed to LINK_BROADCAST_NODE_ID -- already
+                 * let through by this function's own node_id check above,
+                 * the same as every other downlink type here. Versioning
+                 * stays per trap regardless (messages.md: "the list is one,
+                 * the confirmation stays per trap"), which is exactly what
+                 * target_list_apply_part()'s own per-node state already is. */
+                target_list_part_result_t r = target_list_apply_part(
+                    &targets, part.targets_version, part.seq, part.seq_total, part.count, part.tags);
+                if (r == TARGET_LIST_PART_COMPLETED) {
+                    /* Persist BEFORE anything else touches targets: an
+                     * applied-but-unsaved list is exactly the "state that
+                     * was true once, presented as true now" defect
+                     * docs/pending.md names, the instant power is cut
+                     * before the next line runs. */
+                    persist_targets_after_set_targets();
+                } else if (r == TARGET_LIST_PART_TOO_LARGE) {
+                    /* Fail loudly, per target_list.h's own contract: the
+                     * previously committed list is untouched, and the
+                     * operator must be told this edit did not fit rather
+                     * than see it silently truncated or simply never
+                     * confirmed. */
+                    send_fault(STATION_FAULT_TARGET_LIST_TOO_LARGE, NULL, 0);
+                    ESP_LOGW(TAG, "SET_TARGETS downlink rejected: seq_total %u exceeds this node's own capacity",
+                             (unsigned)part.seq_total);
+                } else if (r == TARGET_LIST_PART_MALFORMED) {
+                    ESP_LOGW(TAG, "SET_TARGETS downlink part refused: seq %u/%u does not fit this generation",
+                             (unsigned)part.seq, (unsigned)part.seq_total);
+                }
+                /* ACCEPTED and DUPLICATE need no action here: the first is
+                 * still waiting on more parts, and the second changed
+                 * nothing -- see target_list_part_result_t's own doc
+                 * comment. */
             }
         } else if (frame.msg_type == STATION_MSG_TIME_SYNC) {
             station_time_sync_t sync;
@@ -1542,6 +1699,7 @@ void reader_main(void)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
+    target_list_init(&targets);
     pending_capture_init(&capture);
     peer_liveness_init(&release_liveness);
     reads_batch_init(&reads_batch);
@@ -1578,6 +1736,11 @@ void reader_main(void)
     sd_card_init();
 
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID));
+    /* NVS is only guaranteed initialised after trigger_link_init() above
+     * (its own nvs_flash_init() call) -- restoring the target list any
+     * earlier would read from a partition that may not have been brought
+     * up yet. */
+    restore_targets_from_nvs();
     discover_release();
 
     rfid_frame_parser_t parser;
@@ -1667,11 +1830,14 @@ void reader_main(void)
 
                 /* The gate this whole protocol slice exists for: a disarmed
                  * trap that reads a target tag does not fire. Matching the
-                 * (temporary, hardcoded) target first would fire on an
-                 * unarmed trap; checking armed first is what makes a
-                 * DISARM'd node inert against every tag, target or not. */
+                 * target list first would fire on an unarmed trap; checking
+                 * armed first is what makes a DISARM'd node inert against
+                 * every tag, target or not. target_list_contains() reads
+                 * only the COMMITTED list -- never a list still being
+                 * reassembled, and never the compiled-in TARGET_TAG this
+                 * used to be. */
                 if (station_node_state_is_armed(&node_state) &&
-                    memcmp(tag, TARGET_TAG, RFID_TAG_BYTES) == 0) {
+                    target_list_contains(&targets, tag)) {
                     /* FIRE is sent here, at most -- never a CAPTURED. Whether
                      * this genuinely becomes a capture, a FAULT, or nothing
                      * (unpaired, still in cooldown, or a fire already

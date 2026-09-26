@@ -6,4 +6,5 @@ idf_component_register(SRCS "main.c"
                                      esp_driver_i2c esp_driver_spi esp_driver_sdspi
                                      sdmmc fatfs esp_timer nvs_flash rfid_frame link_frame
                                      trigger_link cobs station_proto status_led button_debounce
-                                     pending_capture peer_liveness trap_cycle pcf8523 sd_record)
+                                     pending_capture peer_liveness trap_cycle pcf8523 sd_record
+                                     reads_batch target_list)

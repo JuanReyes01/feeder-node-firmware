@@ -1430,7 +1430,13 @@ void reader_main(void)
      * perfectly readable for a person watching the log -- and being unable to
      * see what the node thinks while the station link is running is what makes
      * a fault like this one take hours. */
-#ifndef READER_KEEP_LOGS
+    /* READER_DIAG implies a console: a bring-up build that prints nothing is
+     * useless by definition, and every diag variant silently lost its output
+     * for a while when this condition was split off from READER_DIAG to make
+     * READER_KEEP_LOGS possible. Only a build that has neither -- the real
+     * one, where UART0 carries the framed station link and nothing else --
+     * gets silenced. */
+#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG)
     esp_log_set_vprintf(silence_console_logging);
 #endif
 #ifndef READER_DIAG

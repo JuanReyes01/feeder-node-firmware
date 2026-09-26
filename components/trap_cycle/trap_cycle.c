@@ -43,7 +43,10 @@ void trap_cycle_tick(trap_cycle_t *tc)
     }
 
     if (wall_reached(tc->angle)) {
-        tc->angle = TRAP_CYCLE_ANGLE_ARMED;
+        /* Arrived. Relax off the stop before holding: the travel above was
+         * the full reach, and what follows is a position the servo can hold
+         * without fighting. See TRAP_CYCLE_HOLD_BACKOFF_DEG's own comment. */
+        tc->angle = TRAP_CYCLE_ANGLE_HOLD;
         tc->state = TRAP_CYCLE_ARMED;
         return;
     }

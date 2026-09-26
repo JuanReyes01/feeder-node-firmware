@@ -108,6 +108,37 @@ static void test_after_the_whole_sweep_at_the_wall_but_still_arming(void)
     TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
 }
 
+/* The arm travels all the way to the wall -- the servo's own mechanical end --
+ * and only then relaxes by TRAP_CYCLE_HOLD_BACKOFF_DEG to hold.
+ *
+ * Measured on the bench 2026-09-26: holding *at* the wall draws stall current
+ * for the whole armed period and browns out a 4xAA pack, rebooting the board;
+ * holding a few degrees short of it does not reboot but did not reach far
+ * enough to catch the cord. This separates the two: full travel to set the
+ * cord, then a small relax so nothing is fighting an immovable stop.
+ *
+ * Kill: relax during the sweep instead of after it (the arm then never
+ * reaches the wall at all), or hold at the wall itself (the stall returns). */
+static void test_the_arm_reaches_the_wall_then_relaxes_to_hold(void)
+{
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+    trap_cycle_on_arm_press(&tc);
+
+    const int sweep = TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ANGLE_ARMED;
+    for (int i = 0; i < sweep; i++) {
+        trap_cycle_tick(&tc);
+    }
+    /* Still ARMING, and standing exactly on the wall -- the travel is not
+     * shortened by the backoff. */
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
+
+    trap_cycle_tick(&tc);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, trap_cycle_state(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_HOLD, trap_cycle_angle(&tc));
+}
+
 /* Kill: a wall_reached() with the comparison inverted or dropped (e.g.
  * `angle < TRAP_CYCLE_ANGLE_ARMED` instead of `<=`) makes ARMED never
  * reached at all -- confirmed live below. */
@@ -122,7 +153,7 @@ static void test_the_next_tick_after_the_wall_reaches_armed(void)
     }
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_HOLD, trap_cycle_angle(&tc));
 }
 
 /* Kill: a tick() that keeps stepping (or oscillating) once ARMED, instead of
@@ -141,7 +172,7 @@ static void test_ticking_while_armed_does_not_move_the_servo(void)
     trap_cycle_tick(&tc);
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_HOLD, trap_cycle_angle(&tc));
 }
 
 /* ---- Edge case: a press while already ARMING ---------------------------- */
@@ -188,7 +219,7 @@ static void test_a_press_while_armed_is_a_noop(void)
     trap_cycle_on_arm_press(&tc);
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_HOLD, trap_cycle_angle(&tc));
 }
 
 /* ---- Edge case: a press while FIRED re-arms ------------------------------
@@ -399,6 +430,7 @@ int main(void)
     RUN_TEST(test_one_tick_steps_one_degree_and_stays_arming);
     RUN_TEST(test_after_the_whole_sweep_at_the_wall_but_still_arming);
     RUN_TEST(test_the_next_tick_after_the_wall_reaches_armed);
+    RUN_TEST(test_the_arm_reaches_the_wall_then_relaxes_to_hold);
     RUN_TEST(test_ticking_while_armed_does_not_move_the_servo);
     RUN_TEST(test_a_second_press_mid_sweep_does_not_restart_the_sweep);
     RUN_TEST(test_a_press_while_armed_is_a_noop);

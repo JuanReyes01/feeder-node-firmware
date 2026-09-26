@@ -76,6 +76,35 @@
 #define TRAP_CYCLE_ANGLE_ARMED 0
 #endif
 
+/* How far the arm relaxes once it has reached the wall, in degrees.
+ *
+ * The sweep still travels all the way to TRAP_CYCLE_ANGLE_ARMED -- the full
+ * reach is what sets the cord, and shortening it was tried on the bench and
+ * did not catch. What this removes is the *holding*: a servo commanded to a
+ * stop it cannot quite reach draws stall current for as long as the trap is
+ * armed, which browns out a 4xAA pack and reboots the release board
+ * (measured 2026-09-26). Relaxing a couple of degrees after arriving lets the
+ * servo hold a position it can actually reach.
+ *
+ * Whether the cord stays caught while the arm backs off is a property of the
+ * mechanism, not of this code, so this is overridable per build
+ * (-DTRAP_CYCLE_HOLD_BACKOFF_DEG=N) and 0 -- hold at the wall, the prototype's
+ * own behaviour -- stays the default. Nothing changes for a build that does
+ * not ask for it.
+ *
+ * Still not the fix. A mechanical latch holds with no power at all and is
+ * docs/pending.md's first hardware item. */
+#ifndef TRAP_CYCLE_HOLD_BACKOFF_DEG
+#define TRAP_CYCLE_HOLD_BACKOFF_DEG 0
+#endif
+
+/* The angle the arm actually holds while ARMED: the wall, relaxed by the
+ * backoff. Derived once here so the implementation and its tests cannot
+ * disagree about it -- three tests previously asserted TRAP_CYCLE_ANGLE_ARMED
+ * directly, which was only right while the backoff happened to be 0. */
+#define TRAP_CYCLE_ANGLE_HOLD \
+    (TRAP_CYCLE_ANGLE_ARMED + TRAP_CYCLE_HOLD_BACKOFF_DEG)
+
 /* Arming speed: degrees advanced per tick. 1 deg / TRAP_CYCLE_TICK_MS keeps
  * the load gentle so the arm does not slam into the wall. Unchanged from
  * the prototype. */

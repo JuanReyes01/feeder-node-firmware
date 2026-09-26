@@ -47,10 +47,34 @@
 
 #include <stdint.h>
 
-/* Trap geometry, in degrees. Unchanged from the prototype. */
+/* Trap geometry, in degrees. */
 #define TRAP_CYCLE_ANGLE_REST  70 /* held on boot, before arming            */
-#define TRAP_CYCLE_ANGLE_ARMED 0  /* full left: the servo's mechanical end  */
 #define TRAP_CYCLE_ANGLE_FIRED 70 /* release: a full sweep back to rest     */
+
+/* The angle the arm holds once armed. The prototype used 0 -- the servo's
+ * own mechanical end -- and `apps/release/main.c` drives one servo_write()
+ * per loop pass unconditionally, so at 0 the servo spends the whole armed
+ * period pushing against a stop that will not move. That is stall current,
+ * sustained, and it is the first hardware item in docs/pending.md.
+ *
+ * Measured on the bench 2026-09-26: on a 4xAA pack with the servo wired
+ * directly to it, the release board browns out and reboots at the end of the
+ * arming sweep -- exactly when the arm meets the stop and the draw goes from
+ * "moving" to "stalled". Reducing the *travel* does not help, because a
+ * motor's peak is at start-up and is the same over 5 degrees or 70; what
+ * helps is not arriving at the wall at all.
+ *
+ * So this is overridable per build (-DTRAP_CYCLE_ANGLE_ARMED=N) and wants to
+ * be the smallest angle that still holds the cord, found by trying. A few
+ * degrees short of the stop lets the servo hold position against a small
+ * error instead of fighting an immovable object.
+ *
+ * None of this is the real fix. A mechanical latch holds the arm with no
+ * power at all, which is what lets the firmware stop driving PWM entirely --
+ * see docs/pending.md. This only buys a bench that survives being armed. */
+#ifndef TRAP_CYCLE_ANGLE_ARMED
+#define TRAP_CYCLE_ANGLE_ARMED 0
+#endif
 
 /* Arming speed: degrees advanced per tick. 1 deg / TRAP_CYCLE_TICK_MS keeps
  * the load gentle so the arm does not slam into the wall. Unchanged from

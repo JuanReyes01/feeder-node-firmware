@@ -86,13 +86,21 @@ static void test_one_tick_steps_one_degree_and_stays_arming(void)
  * transition to ARMED does not happen until the following tick sees that
  * angle already at rest. This test pins that one-tick lag exactly where the
  * prototype put it, rather than reinventing the timing. */
-static void test_after_seventy_ticks_at_the_wall_but_still_arming(void)
+static void test_after_the_whole_sweep_at_the_wall_but_still_arming(void)
 {
     trap_cycle_t tc;
     trap_cycle_init(&tc);
     trap_cycle_on_arm_press(&tc);
 
-    for (int i = 0; i < 70; i++) {
+    /* Derived, not written down: the sweep is however many degrees separate
+     * rest from the armed angle, one per tick. This used to be a literal 70,
+     * which was only right while TRAP_CYCLE_ANGLE_ARMED happened to be 0 --
+     * it is now overridable per build so the servo can stop short of its
+     * mechanical stop and not stall there (see the header). A magic number
+     * that merely coincides with a derived one is a test that pins the
+     * coincidence instead of the behaviour. */
+    const int sweep = TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ANGLE_ARMED;
+    for (int i = 0; i < sweep; i++) {
         trap_cycle_tick(&tc);
     }
 
@@ -389,7 +397,7 @@ int main(void)
     RUN_TEST(test_init_starts_idle_at_the_rest_angle_even_over_stale_memory);
     RUN_TEST(test_arm_press_from_idle_starts_arming);
     RUN_TEST(test_one_tick_steps_one_degree_and_stays_arming);
-    RUN_TEST(test_after_seventy_ticks_at_the_wall_but_still_arming);
+    RUN_TEST(test_after_the_whole_sweep_at_the_wall_but_still_arming);
     RUN_TEST(test_the_next_tick_after_the_wall_reaches_armed);
     RUN_TEST(test_ticking_while_armed_does_not_move_the_servo);
     RUN_TEST(test_a_second_press_mid_sweep_does_not_restart_the_sweep);

@@ -60,39 +60,47 @@ bool pcf8523_oscillator_stopped(const pcf8523_regs_t *regs)
     return (regs->seconds & 0x80) != 0;
 }
 
+void pcf8523_epoch_to_civil(uint32_t epoch, pcf8523_civil_time_t *civil)
+{
+    uint32_t days = epoch / 86400U;
+    uint32_t time_of_day = epoch % 86400U;
+
+    civil_from_days((int64_t)days, &civil->year, &civil->month, &civil->day);
+
+    civil->hour = time_of_day / 3600U;
+    civil->minute = (time_of_day % 3600U) / 60U;
+    civil->second = time_of_day % 60U;
+}
+
 bool pcf8523_epoch_to_regs(uint32_t epoch, pcf8523_regs_t *regs)
 {
     if (epoch < PCF8523_MIN_EPOCH || epoch >= PCF8523_MAX_EPOCH) {
         return false;
     }
 
-    uint32_t days = epoch / 86400U;
-    uint32_t time_of_day = epoch % 86400U;
+    /* Same days_from_civil()/civil_from_days() split pcf8523_epoch_to_civil()
+     * uses -- one call here instead of a second copy of the days/
+     * time-of-day arithmetic, now that both need it. */
+    pcf8523_civil_time_t civil;
+    pcf8523_epoch_to_civil(epoch, &civil);
 
-    int64_t year;
-    unsigned month, day;
-    civil_from_days((int64_t)days, &year, &month, &day);
-
-    unsigned hour = time_of_day / 3600U;
-    unsigned minute = (time_of_day % 3600U) / 60U;
-    unsigned second = time_of_day % 60U;
-
-    /* 1970-01-01 (epoch 0, days == 0) was a Thursday: weekday 4 in the
-     * 0=Sunday..6=Saturday scheme messages.md and this chip both use. `days`
-     * is never negative here (epoch is unsigned and already floor-checked
-     * above), so a plain modulo is exact -- no negative-remainder trap to
-     * dodge, unlike civil_from_days()'s own era arithmetic. */
-    unsigned weekday = (unsigned)((days + 4U) % 7U);
+    /* 1970-01-01 (epoch 0, whole days since epoch == 0) was a Thursday:
+     * weekday 4 in the 0=Sunday..6=Saturday scheme messages.md and this chip
+     * both use. epoch/86400 is never negative here (epoch is unsigned and
+     * already floor-checked above), so a plain modulo is exact -- no
+     * negative-remainder trap to dodge, unlike civil_from_days()'s own era
+     * arithmetic. */
+    unsigned weekday = (unsigned)(((epoch / 86400U) + 4U) % 7U);
 
     /* Bit7 (OS) cleared: writing a real time is precisely the act that
      * clears it (the datasheet's own rule) -- see pcf8523.h's comment. */
-    regs->seconds = bcd_encode(second);
-    regs->minutes = bcd_encode(minute);
-    regs->hours = bcd_encode(hour);
-    regs->days = bcd_encode(day);
+    regs->seconds = bcd_encode(civil.second);
+    regs->minutes = bcd_encode(civil.minute);
+    regs->hours = bcd_encode(civil.hour);
+    regs->days = bcd_encode(civil.day);
     regs->weekdays = (uint8_t)weekday;
-    regs->months = bcd_encode(month);
-    regs->years = bcd_encode((unsigned)(year - PCF8523_YEAR_BASE));
+    regs->months = bcd_encode(civil.month);
+    regs->years = bcd_encode((unsigned)(civil.year - PCF8523_YEAR_BASE));
 
     return true;
 }

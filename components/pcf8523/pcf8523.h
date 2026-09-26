@@ -95,6 +95,33 @@ typedef enum {
  * with it. */
 #define NODE_CLOCK_EPOCH_FLOOR 1735689600U /* 2025-01-01T00:00:00Z */
 
+/* Calendar civil time decomposed from a UTC epoch: proleptic Gregorian
+ * year/month/day plus time-of-day. Unlike pcf8523_regs_t, year here is a
+ * plain calendar year (e.g. 2026) -- it carries none of the RTC's own BCD
+ * packing or PCF8523_YEAR_BASE offset, because there is no chip register
+ * behind it, just the calendar itself. */
+typedef struct {
+    int64_t year;    /* proleptic Gregorian, e.g. 2026 */
+    unsigned month;  /* 1-12 */
+    unsigned day;    /* 1-31 */
+    unsigned hour;   /* 0-23 */
+    unsigned minute; /* 0-59 */
+    unsigned second; /* 0-59 */
+} pcf8523_civil_time_t;
+
+/* Decomposes epoch (UTC seconds since 1970-01-01T00:00:00Z) into calendar
+ * civil time, reusing the same days_from_civil()/civil_from_days() pair
+ * pcf8523_epoch_to_regs() and pcf8523_regs_to_epoch() already use for
+ * exactly this arithmetic -- see this header's own top comment for why one
+ * date algorithm beats two. Unlike those two functions, this is NOT bounded
+ * to [2000-01-01T00:00:00Z, 2100-01-01T00:00:00Z): there is no two-digit
+ * BCD year register to overflow here, so every epoch a uint32_t can hold
+ * (1970-01-01T00:00:00Z through 2106-02-07T06:28:15Z) decodes to a real
+ * calendar date. Added for components/sd_record, which renders epoch_utc as
+ * ISO-8601 and must not duplicate this arithmetic to do it -- see that
+ * component's own header comment. Never fails. */
+void pcf8523_epoch_to_civil(uint32_t epoch, pcf8523_civil_time_t *civil);
+
 /* Whether epoch is plausibly real rather than an unset PCF8523's own
  * hardware default -- the one rule this whole driver exists to get right.
  * An unset PCF8523 always reads back exactly 2000-01-01T00:00:00Z (epoch

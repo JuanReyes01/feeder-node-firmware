@@ -267,6 +267,86 @@ static void test_round_trip_across_a_wide_span_of_years_and_months(void)
     }
 }
 
+/* ---- pcf8523_epoch_to_civil(): calendar decomposition for components/sd_record ---- */
+
+/* Parses one of VECTORS[]'s own "YYYY-MM-DDTHH:MM:SSZ" strings into plain
+ * integers -- the same literals already used above, re-read rather than
+ * re-typed, so this test does not introduce a third set of hand-copied
+ * numbers to keep in sync with the other two. */
+static void parse_iso(const char *iso, int64_t *year, unsigned *month, unsigned *day, unsigned *hour,
+                      unsigned *minute, unsigned *second)
+{
+    int y, mo, d, h, mi, s;
+    int fields = sscanf(iso, "%4d-%2d-%2dT%2d:%2d:%2dZ", &y, &mo, &d, &h, &mi, &s);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(6, fields, iso);
+    *year = y;
+    *month = (unsigned)mo;
+    *day = (unsigned)d;
+    *hour = (unsigned)h;
+    *minute = (unsigned)mi;
+    *second = (unsigned)s;
+}
+
+/* Mutation this kills: swapping which civil_from_days() output lands in
+ * which field (e.g. month and day transposed), or an off-by-one in the
+ * hour/minute/second split from time-of-day. Cross-checked against the same
+ * `date -u -d` derived vectors the BCD-register tests above already use, so
+ * this is not a tautological check against pcf8523_epoch_to_civil()'s own
+ * arithmetic. */
+static void test_epoch_to_civil_matches_independent_reference_vectors(void)
+{
+    for (size_t i = 0; i < VECTOR_COUNT; i++) {
+        int64_t expected_year;
+        unsigned expected_month, expected_day, expected_hour, expected_minute, expected_second;
+        parse_iso(VECTORS[i].iso, &expected_year, &expected_month, &expected_day, &expected_hour,
+                  &expected_minute, &expected_second);
+
+        pcf8523_civil_time_t civil;
+        memset(&civil, 0xAA, sizeof(civil));
+        pcf8523_epoch_to_civil(VECTORS[i].epoch, &civil);
+
+        TEST_ASSERT_EQUAL_INT64_MESSAGE(expected_year, civil.year, VECTORS[i].iso);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(expected_month, civil.month, VECTORS[i].iso);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(expected_day, civil.day, VECTORS[i].iso);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(expected_hour, civil.hour, VECTORS[i].iso);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(expected_minute, civil.minute, VECTORS[i].iso);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(expected_second, civil.second, VECTORS[i].iso);
+    }
+}
+
+/* The whole reason this function exists separately from
+ * pcf8523_epoch_to_regs()/pcf8523_regs_to_epoch(): epoch 0
+ * (1970-01-01T00:00:00Z) and epoch 4294967295 (2106-02-07T06:28:15Z, the
+ * largest value a uint32_t epoch can hold) both fall OUTSIDE
+ * [2000-01-01T00:00:00Z, 2100-01-01T00:00:00Z) -- pcf8523_epoch_to_regs()
+ * rejects both (see test_year_1999_is_outside_the_representable_range and
+ * test_year_2100_is_outside_the_representable_range above). If
+ * components/sd_record reused a BCD-bounded conversion for its ISO-8601
+ * rendering, either value would be unrepresentable and it would have to
+ * invent its own second date algorithm to cover them -- exactly what this
+ * task's own instructions rule out. Mutation this kills: reintroducing the
+ * PCF8523_MIN_EPOCH/PCF8523_MAX_EPOCH bound check into this function. */
+static void test_epoch_to_civil_is_not_bounded_to_the_rtcs_representable_range(void)
+{
+    pcf8523_civil_time_t civil;
+
+    pcf8523_epoch_to_civil(0U, &civil);
+    TEST_ASSERT_EQUAL_INT64(1970, civil.year);
+    TEST_ASSERT_EQUAL_UINT(1, civil.month);
+    TEST_ASSERT_EQUAL_UINT(1, civil.day);
+    TEST_ASSERT_EQUAL_UINT(0, civil.hour);
+    TEST_ASSERT_EQUAL_UINT(0, civil.minute);
+    TEST_ASSERT_EQUAL_UINT(0, civil.second);
+
+    pcf8523_epoch_to_civil(4294967295U, &civil);
+    TEST_ASSERT_EQUAL_INT64(2106, civil.year);
+    TEST_ASSERT_EQUAL_UINT(2, civil.month);
+    TEST_ASSERT_EQUAL_UINT(7, civil.day);
+    TEST_ASSERT_EQUAL_UINT(6, civil.hour);
+    TEST_ASSERT_EQUAL_UINT(28, civil.minute);
+    TEST_ASSERT_EQUAL_UINT(15, civil.second);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -282,5 +362,7 @@ int main(void)
     RUN_TEST(test_a_real_2026_reading_is_plausible);
     RUN_TEST(test_reference_epoch_matches_the_independent_date_command_oracle);
     RUN_TEST(test_round_trip_across_a_wide_span_of_years_and_months);
+    RUN_TEST(test_epoch_to_civil_matches_independent_reference_vectors);
+    RUN_TEST(test_epoch_to_civil_is_not_bounded_to_the_rtcs_representable_range);
     return UNITY_END();
 }

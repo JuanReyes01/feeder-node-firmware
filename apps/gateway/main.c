@@ -105,6 +105,67 @@
  * change. Enabling it would require every board on this channel -- reader,
  * release, and this one -- to set the same protocol bitmask, the same way
  * they must already all agree on TRIGGER_LINK_CHANNEL.
+ *
+ * ---- A genuine crash still corrupts the wire, and this board accepts that --
+ *
+ * Confirmed on real hardware: a task watchdog panic (traced to and fixed --
+ * see GATEWAY_LOOP_IDLE_MS's own comment -- as a ROUTINE condition this
+ * board must never trigger on its own) still printed its backtrace onto
+ * UART0 even in the real, non-GATEWAY_KEEP_LOGS build. The reason is that
+ * silence_console_logging() only intercepts esp_log_set_vprintf()'s own
+ * hook -- ESP-IDF's task-watchdog and panic handlers print through
+ * esp_rom_printf() directly, which bypasses that hook entirely. There is no
+ * cheap way to also silence THAT without either disabling the panic
+ * handler's own diagnostic output wholesale (losing it during bring-up,
+ * exactly when it is needed most) or routing the console to a GPIO this
+ * board does not have spare, and this file does neither.
+ *
+ * DECISION: a genuine, rare crash is allowed to corrupt the wire, and this
+ * is accepted rather than fought. Three reasons, together:
+ *
+ *   1. The one ROUTINE cause this board could produce on its own -- the
+ *      main task starving IDLE0 -- is fixed (GATEWAY_LOOP_IDLE_MS below).
+ *      What remains is a genuine fault (a real bug, a hardware glitch, a
+ *      stack overflow), not a condition normal operation reaches.
+ *   2. After a panic, ESP-IDF's default handler reboots this board, which
+ *      re-initialises UART0 and resumes framed traffic. The station's own
+ *      cobs_stream_feed() (feeder-side FrameStream) already resyncs after
+ *      a corrupted block by scanning forward to the next 0x00 delimiter --
+ *      exactly the resilience this project already relies on for ANY
+ *      corrupted byte on this wire, panic text included. A burst of
+ *      decode_errors during and immediately after a crash is not a new
+ *      failure mode this file introduces.
+ *   3. Trying to suppress it would make a genuinely broken gateway look
+ *      like a quiet, healthy one -- worse than a burst of garbage a
+ *      station operator can see and a technician can search a crash log
+ *      for. The station's own decode_errors climbing IS this board
+ *      announcing its own failure, in the one channel it has, honestly.
+ *
+ * ---- Proposal, not built here: a gateway that can speak for itself --------
+ *
+ * This board deliberately interprets and synthesizes nothing on a TRAP's
+ * behalf (requirement 2). It is nonetheless a box that will sit in a field,
+ * unattended, and today has no way to report ITS OWN health once flashed:
+ * a wedged UART, a route table stuck at GATEWAY_ROUTE_TABLE_FULL, or a
+ * genuine crash loop are all invisible to the station unless a person is
+ * watching decode_errors climb and guesses why.
+ *
+ * PROPOSAL (out of scope for this change -- not implemented): give this
+ * board its own node_id (a small, reserved range distinct from any trap's,
+ * the same way GATEWAY_NODE_ID below is already distinct from every trap's
+ * own compiled-in one) and let it periodically construct and send its OWN
+ * STATION_MSG_HEARTBEAT/STATION_MSG_FAULT uplinks -- as ITSELF, never
+ * wrapping or attributing them to any trap's node_id, and never in
+ * response to, or instead of, a trap's own uplink. This would need: (a) a
+ * station-side decision that a HEARTBEAT from a node_id in that reserved
+ * range means "the gateway," not a trap -- feeder-field-station's own
+ * concern, not this repo's; (b) this board to gain the small pieces of
+ * components/station_proto it currently has no reason to link
+ * (station_encode_heartbeat/fault) purely to describe itself; and (c) a
+ * decision on cadence that does not compete for airtime with real trap
+ * traffic. None of this contradicts requirement 2 -- a bridge reporting on
+ * ITSELF is not answering on a trap's behalf -- but it is new scope, and
+ * this change does not add it.
  */
 #include <inttypes.h>
 #include <stdarg.h>
@@ -154,6 +215,44 @@ _Static_assert(LINK_HEADER_BYTES + STATION_READS_MAX_PAYLOAD_BYTES <= LINK_PAYLO
 #define STATION_UART       UART_NUM_0
 #define STATION_BAUD       115200
 #define STATION_RX_CHUNK   64
+
+/* How long gateway_main()'s one blocking wait yields for when nothing is
+ * pending -- see that function's own call site comment.
+ *
+ * REGRESSION NOTE, confirmed on real hardware: a previous version of this
+ * file paced its loop with `vTaskDelay(pdMS_TO_TICKS(5))` at the BOTTOM of
+ * the loop instead of a real blocking receive at the top. That looks like
+ * a delay, and it silently was not one: pdMS_TO_TICKS() truncates towards
+ * zero, and at this project's FreeRTOS tick rate (100 Hz --
+ * portTICK_PERIOD_MS == 10 ms), pdMS_TO_TICKS(5) is exactly 0.
+ * vTaskDelay(0)'s own FreeRTOS documentation is explicit that this
+ * "will not cause a switch to a lower priority task" -- it only yields to
+ * an equal-priority ready task, of which this board's single main task
+ * has none, so the call returned immediately, forever, and the loop spun
+ * at full speed. IDLE0 -- which the ESP-IDF task watchdog is subscribed to
+ * expect a reset from -- never ran, and the watchdog panicked, dumping its
+ * backtrace onto this same UART0 every CONFIG_ESP_TASK_WDT_TIMEOUT_S (the
+ * exact 5 s cadence a station-side capture showed). Confirmed via
+ * xtensa-esp32-elf-addr2line against the crashing firmware.elf: the
+ * watchdog's own snapshot caught the main task inside this file's
+ * uart_read_bytes() call, consistent with a loop that never blocked long
+ * enough anywhere else to be caught doing something different.
+ *
+ * 20 ms mirrors components/trap_cycle's own TRAP_CYCLE_TICK_MS --
+ * apps/release/main.c's own precedent for pacing a whole loop off one
+ * trigger_link_receive() call -- and clears the >=1-tick floor with
+ * margin. See the _Static_assert directly below, which pins that floor at
+ * compile time using the real FreeRTOS macro rather than trusting this
+ * comment alone to keep it from shrinking back under one tick unnoticed.
+ * components/tick_pacing's own host-tested suite pins the general
+ * arithmetic rule this note describes, for any future call site in this
+ * codebase tempted to make the same choice. */
+#define GATEWAY_LOOP_IDLE_MS 20
+
+_Static_assert(pdMS_TO_TICKS(GATEWAY_LOOP_IDLE_MS) >= 1,
+               "GATEWAY_LOOP_IDLE_MS must round to at least one real FreeRTOS tick -- "
+               "see this constant's own comment for the incident this assertion exists to "
+               "make impossible to reintroduce silently");
 
 static void station_uart_init(void)
 {
@@ -304,7 +403,21 @@ void gateway_main(void)
 
     for (;;) {
         trigger_link_rx_t rx;
-        while (trigger_link_receive(&rx, 0)) {
+        /* The ONE blocking call this loop makes, and load-bearing for a
+         * reason a previous version of this loop got wrong on real
+         * hardware: only its FIRST call this pass waits
+         * GATEWAY_LOOP_IDLE_MS for a frame; `first` then flips false, and
+         * every further call this pass (more frames already queued, or
+         * none) uses timeout 0 -- so there is at most one real wait per
+         * pass, the same "one blocking call paces the whole loop" shape
+         * apps/release/main.c's own main loop already uses
+         * (trigger_link_receive(&rx, TRAP_CYCLE_TICK_MS)), not a new
+         * pattern invented for this board. See GATEWAY_LOOP_IDLE_MS's own
+         * comment for why this must be a REAL wait, not merely a
+         * nonblocking poll dressed up as one. */
+        bool first = true;
+        while (trigger_link_receive(&rx, first ? GATEWAY_LOOP_IDLE_MS : 0)) {
+            first = false;
             link_frame_t frame;
             if (!link_frame_decode(rx.raw, rx.len, &frame)) {
                 /* A frame from a MAC that never sent a decodable one: no
@@ -355,14 +468,11 @@ void gateway_main(void)
             handle_downlink_from_station(&frame, frame_buf, frame_len);
         }
 
-        /* Neither drain above blocks: this paces the loop so it yields to
-         * the scheduler (and feeds the watchdog) instead of spinning at
-         * 100% CPU between an ESP-NOW frame and a UART byte, the same
-         * reason apps/release/main.c's own main loop is paced by
-         * trigger_link_receive()'s timeout. This board polls two
-         * independent sources each pass, so a single blocking receive
-         * cannot serve as that pacing the way it does there -- an explicit,
-         * short delay does instead. */
-        vTaskDelay(pdMS_TO_TICKS(5));
+        /* No delay here, deliberately: the trigger_link_receive() call at
+         * the top of this pass already blocked for up to
+         * GATEWAY_LOOP_IDLE_MS if nothing was pending, which is what feeds
+         * IDLE0 now -- a second wait here would only add latency to
+         * whatever this pass's UART servicing just handled (ARM/
+         * SET_TARGETS crossing this exact path) for no further benefit. */
     }
 }

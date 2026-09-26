@@ -293,6 +293,170 @@ static void test_fault_refuses_a_nonzero_detail_length_with_no_detail_pointer(vo
     TEST_ASSERT_EQUAL_size_t(0, station_encode_fault(&fault, out, sizeof(out)));
 }
 
+/* ---- READS (0x06): no cross-implementation vector ------------------------
+ * Same situation as FAULT above, and for the same underlying reason
+ * messages.md's own note on this message spells out directly: "The firmware
+ * has not implemented payloads yet" was true for the whole file when that
+ * note was written, and remains true specifically for READS -- this is
+ * phase 1 of a two-phase change, firmware only; the station's own decoder
+ * for 0x06 is phase 2, still to come. There is nothing on the Python side
+ * yet to run and pin a vector against. These vectors are instead
+ * hand-derived straight from messages.md's own field order: count(1),
+ * clock_trusted(1), then count x [tag[7], epoch(4)], little-endian
+ * throughout like every other multi-byte field this file's header comment
+ * already requires. When feeder-field-station adds domain/payloads.py's
+ * decode_reads(), this suite should adopt its output as HB_A/CAP_A already
+ * do -- see messages.md's own note for why that restores the shared-vector
+ * guarantee the rest of this file relies on. */
+
+static const uint8_t READS_SINGLE[] = {
+    0x01, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xC0, 0xFF, 0x69, 0x67,
+};
+
+static const uint8_t READS_MULTI[] = {
+    0x02, 0x01,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xC0, 0xFF, 0x69, 0x67,
+    0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x18, 0x02, 0x6A, 0x67,
+};
+
+/* clock_trusted = false, epoch = 0: the exact ambiguous case messages.md's
+ * own note calls out -- "epoch = 0 is ambiguous in a binary payload -- it
+ * is also a real midnight in 1970" -- proven here by encoding it and
+ * checking the trust byte independently, never inferred from the epoch. */
+static const uint8_t READS_UNTRUSTED[] = {
+    0x01, 0x00, 0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* Kill: swapping count and clock_trusted's write order happens to be
+ * invisible here (count=1, clock_trusted=true both encode as byte value 1)
+ * -- confirmed live, and exactly why
+ * test_reads_encodes_multiple_reads_each_keeping_its_own_tag_and_epoch below
+ * uses count=2, where the same swap changes byte 0 to 0x01 and is caught. A
+ * mutation that instead writes the count high byte or omits a byte entirely
+ * still fails this test's own length assertion. */
+static void test_reads_encodes_a_single_trusted_read(void)
+{
+    const station_read_t reads[] = {
+        {.tag = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}, .epoch = 1735000000},
+    };
+    const station_reads_t batch = {.count = 1, .clock_trusted = true, .reads = reads};
+    size_t len = station_encode_reads(&batch, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(READS_SINGLE), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(READS_SINGLE, out, sizeof(READS_SINGLE));
+}
+
+/* Kill: a loop that reuses the first read's tag/epoch for every entry
+ * (copy-paste of an index bug) makes the second entry's bytes wrong here,
+ * even though test_reads_encodes_a_single_trusted_read alone would still
+ * pass -- confirmed live. Proves entries are encoded in order, each with
+ * its own tag and its own epoch, exactly as messages.md requires: "every
+ * read keeps its own tag and its own epoch". */
+static void test_reads_encodes_multiple_reads_each_keeping_its_own_tag_and_epoch(void)
+{
+    const station_read_t reads[] = {
+        {.tag = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}, .epoch = 1735000000},
+        {.tag = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00}, .epoch = 1735000600},
+    };
+    const station_reads_t batch = {.count = 2, .clock_trusted = true, .reads = reads};
+    size_t len = station_encode_reads(&batch, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(READS_MULTI), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(READS_MULTI, out, sizeof(READS_MULTI));
+}
+
+/* Kill: a station_encode_reads() that hardcodes clock_trusted = 1 (or
+ * derives it from the epoch instead of the caller's own flag) makes this
+ * fail -- confirmed live. This is the exact rule messages.md pins: "Trust
+ * is never inferred from the epoch's value, on either side" -- an epoch of
+ * 0 here must still encode whatever clock_trusted the caller passed, not a
+ * value read back out of the epoch. */
+static void test_reads_untrusted_batch_keeps_the_epoch_and_marks_trust_zero(void)
+{
+    const station_read_t reads[] = {
+        {.tag = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06}, .epoch = 0},
+    };
+    const station_reads_t batch = {.count = 1, .clock_trusted = false, .reads = reads};
+    size_t len = station_encode_reads(&batch, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(READS_UNTRUSTED), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(READS_UNTRUSTED, out, sizeof(READS_UNTRUSTED));
+}
+
+/* Kill: dropping the count == 0 guard makes this write a 2-byte header for
+ * an empty batch instead of refusing it -- confirmed live. `reads` is a
+ * real, non-NULL (if unused) array here deliberately, so this test isolates
+ * the count == 0 guard from the separate reads == NULL guard below it --
+ * a mutant that drops only the count == 0 check would otherwise still be
+ * caught by the NULL check alone, which would not actually prove this
+ * guard exists. A READS frame that reports nothing read is not a
+ * well-formed batch; reads_batch.h's own flush rules never produce one (a
+ * flush only ever fires while count > 0). */
+static void test_reads_refuses_an_empty_batch(void)
+{
+    const station_read_t unused_reads[1] = {{0}};
+    const station_reads_t batch = {.count = 0, .clock_trusted = true, .reads = unused_reads};
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_reads(&batch, out, sizeof(out)));
+}
+
+/* Kill: dropping the upper-bound guard makes this read 18 entries past the
+ * 17 actually provided, and either crashes or silently emits a
+ * messages.md-violating frame with count=18 -- confirmed live. The output
+ * buffer here is deliberately sized to fit all 18 entries (200 bytes, one
+ * more than STATION_READS_MAX_PAYLOAD_BYTES), so this isolates the
+ * count > STATION_READS_MAX_COUNT guard from the separate out_cap guard --
+ * with the shared 64-byte `out` buffer instead, a mutant that drops only
+ * this guard would still be caught by the buffer-too-small check alone,
+ * which would not actually prove this guard exists. 17 is not an arbitrary
+ * cap: messages.md's own count field is one byte, and this component's own
+ * flush rule never opens an 18th slot (see reads_batch.h's
+ * READS_BATCH_MAX_READS). */
+static void test_reads_refuses_a_count_above_seventeen(void)
+{
+    station_read_t reads[18];
+    memset(reads, 0, sizeof(reads));
+    const station_reads_t batch = {.count = 18, .clock_trusted = true, .reads = reads};
+    uint8_t big[200];
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_reads(&batch, big, sizeof(big)));
+}
+
+/* Kill: removing the out_cap check makes this write past `tiny`'s bounds
+ * instead of refusing -- confirmed live as a clean SIGSEGV, the same
+ * unambiguous kill test_fault_refuses_a_nonzero_detail_length_with_no_
+ * detail_pointer above already relies on, and the same "0 means it does
+ * not fit" contract every encoder in this file already uses. */
+static void test_reads_refuses_a_buffer_that_does_not_fit(void)
+{
+    const station_read_t reads[] = {
+        {.tag = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}, .epoch = 1735000000},
+    };
+    const station_reads_t batch = {.count = 1, .clock_trusted = true, .reads = reads};
+    uint8_t tiny[sizeof(READS_SINGLE) - 1];
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_reads(&batch, tiny, sizeof(tiny)));
+}
+
+/* A full 17-read batch -- the count-based flush trigger -- must still fit
+ * messages.md's own 200-byte payload_len ceiling: 2 + 17*11 = 189. This is
+ * the arithmetic that makes 17 (not some rounder number) the right cap;
+ * proven here rather than only asserted in a comment. */
+static void test_reads_full_seventeen_read_batch_fits_the_200_byte_frame_limit(void)
+{
+    station_read_t reads[STATION_READS_MAX_COUNT];
+    for (uint8_t i = 0; i < STATION_READS_MAX_COUNT; i++) {
+        memset(reads[i].tag, i, STATION_TAG_BYTES);
+        reads[i].epoch = 1735000000u + i;
+    }
+    const station_reads_t batch = {
+        .count = STATION_READS_MAX_COUNT, .clock_trusted = true, .reads = reads,
+    };
+    /* The shared `out` buffer above (64 bytes) is sized for every other
+     * payload in this file, none of which come close to 189 bytes -- a full
+     * READS batch is the one payload here that needs its own, larger
+     * buffer. */
+    uint8_t big[STATION_READS_MAX_PAYLOAD_BYTES];
+    size_t len = station_encode_reads(&batch, big, sizeof(big));
+    TEST_ASSERT_EQUAL_size_t(STATION_READS_MAX_PAYLOAD_BYTES, len);
+    TEST_ASSERT_TRUE(len <= 200);
+    TEST_ASSERT_EQUAL_UINT8(STATION_READS_MAX_COUNT, big[0]);
+}
+
 /* ---- Node state: idle / armed / fired, and the fire gate ---------------- */
 
 static void test_node_state_starts_idle_and_not_armed(void)
@@ -600,6 +764,13 @@ int main(void)
     RUN_TEST(test_heartbeat_refuses_a_buffer_that_does_not_fit);
     RUN_TEST(test_captured_matches_the_stations_decoder_field_by_field);
     RUN_TEST(test_captured_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_reads_encodes_a_single_trusted_read);
+    RUN_TEST(test_reads_encodes_multiple_reads_each_keeping_its_own_tag_and_epoch);
+    RUN_TEST(test_reads_untrusted_batch_keeps_the_epoch_and_marks_trust_zero);
+    RUN_TEST(test_reads_refuses_an_empty_batch);
+    RUN_TEST(test_reads_refuses_a_count_above_seventeen);
+    RUN_TEST(test_reads_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_reads_full_seventeen_read_batch_fits_the_200_byte_frame_limit);
     RUN_TEST(test_fault_encodes_code_then_detail_in_order);
     RUN_TEST(test_fault_encodes_with_no_detail_at_all);
     RUN_TEST(test_fault_refuses_a_buffer_that_does_not_fit);

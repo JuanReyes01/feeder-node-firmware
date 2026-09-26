@@ -32,6 +32,7 @@
 #define STATION_MSG_HEARTBEAT 0x02
 #define STATION_MSG_CAPTURED  0x04
 #define STATION_MSG_FAULT     0x05
+#define STATION_MSG_READS     0x06
 
 /* Downlink message types, messages.md "Downlink, station to node". */
 #define STATION_MSG_ARM       0x81
@@ -169,6 +170,77 @@ typedef struct {
  * extended to cover the one way this particular struct can be internally
  * inconsistent that a fixed-size payload never could. */
 size_t station_encode_fault(const station_fault_t *fault, uint8_t *out, size_t out_cap);
+
+/* ---- Uplink: READS (0x06) -------------------------------------------------
+ * Field order, messages.md: count(1), clock_trusted(1), then count x
+ * [tag[7], epoch(4)] -- a batch of individual reads, every one keeping its
+ * own tag and its own epoch. messages.md's own note on this message has the
+ * full argument for why this is a batch rather than one frame per read (a
+ * 9-byte link_frame header would otherwise be spent on 11 bytes of content),
+ * and for why batching stops at the wire: nothing here is collapsed into a
+ * visit the way docs/design.md 3.2 briefly tried and then reversed --
+ * "the node no longer collapses anything ... computing visits from them
+ * belongs to the analysis application."
+ *
+ * The batching decision itself -- when a batch is open, when it is full,
+ * when the flush timer or a clock_trusted change closes it -- is NOT this
+ * file's job: this component only ever turns an already-decided batch into
+ * wire bytes, the same split link_frame_encode() keeps from every payload
+ * encoder in this file. That decision lives in components/reads_batch,
+ * host-tested on its own, exactly as messages.md's flush rule ("17 reads or
+ * 3 seconds, whichever comes first, and also whenever clock_trusted would
+ * change mid-batch") describes it. apps/reader/main.c is the only place
+ * that owns a reads_batch_t and calls both that component and this encoder.
+ *
+ * clock_trusted is one byte for the whole batch, not a bit per read --
+ * messages.md's own reasoning: "the clock cannot change state inside a
+ * window the node flushes on" (reads_batch.h enforces that by flushing
+ * whenever it would), and the flag has to exist at all because epoch = 0 is
+ * ambiguous in a binary payload -- it is also a real midnight in 1970, and
+ * unlike components/sd_record's per-row empty-timestamp answer, there is no
+ * "leave this field blank" option in a fixed-width binary payload. Trust is
+ * never inferred from any entry's epoch value here, on either side -- see
+ * test_reads_untrusted_batch_keeps_the_epoch_and_marks_trust_zero. */
+#define STATION_READS_TAG_BYTES     STATION_TAG_BYTES
+#define STATION_READS_ENTRY_BYTES   (STATION_READS_TAG_BYTES + 4) /* tag[7] + epoch(4) = 11 */
+#define STATION_READS_HEADER_BYTES  2                             /* count(1) + clock_trusted(1) */
+/* messages.md's flush rule never opens an 18th slot (reads_batch.h's own
+ * READS_BATCH_MAX_READS): 17 is where the count-based flush fires, not an
+ * arbitrary round number. This is also, independently, the largest count a
+ * one-byte length prefix and a 200-byte frame payload both agree on --
+ * 2 + 17*11 = 189, comfortably under messages.md's own "payload_len <= 200"
+ * -- so a batch this component is ever asked to encode always fits. */
+#define STATION_READS_MAX_COUNT        17
+#define STATION_READS_MAX_PAYLOAD_BYTES \
+    (STATION_READS_HEADER_BYTES + STATION_READS_MAX_COUNT * STATION_READS_ENTRY_BYTES)
+
+typedef struct {
+    uint8_t  tag[STATION_READS_TAG_BYTES];
+    uint32_t epoch;
+} station_read_t;
+
+typedef struct {
+    uint8_t               count;         /* 1..STATION_READS_MAX_COUNT */
+    bool                  clock_trusted; /* one byte for the whole batch, see above */
+    const station_read_t *reads;         /* count entries, in read order; must be
+                                           * non-NULL whenever count != 0 */
+} station_reads_t;
+
+/* Encodes a READS payload into out. Returns the number of bytes written --
+ * STATION_READS_HEADER_BYTES + count * STATION_READS_ENTRY_BYTES -- or 0 if
+ * count is 0, count exceeds STATION_READS_MAX_COUNT, reads is NULL while
+ * count != 0, or out_cap is too small: the same "0 means it does not fit or
+ * is not well-formed" convention station_encode_fault() already uses for
+ * the one other variable-shaped payload in this file. A batch of count == 0
+ * is refused rather than emitted as a valid empty frame -- reads_batch.h's
+ * own flush rules never produce one (every flush fires while at least one
+ * read is pending), so there is no legitimate call site for it, and an
+ * empty READS frame would need count == 0 to mean something as a message no
+ * flush rule here can ever actually build.
+ *
+ * Caller-owned, no malloc: `reads` is only ever read here, in the order
+ * given, once. */
+size_t station_encode_reads(const station_reads_t *batch, uint8_t *out, size_t out_cap);
 
 /* ---- Downlink: ARM (0x81) / DISARM (0x82) --------------------------------
  * ARM's payload, messages.md: expires_epoch(4), little endian, "0 = until

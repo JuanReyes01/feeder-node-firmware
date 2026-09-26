@@ -80,6 +80,31 @@ size_t station_encode_fault(const station_fault_t *fault, uint8_t *out, size_t o
     return (size_t)(p - out);
 }
 
+size_t station_encode_reads(const station_reads_t *batch, uint8_t *out, size_t out_cap)
+{
+    if (batch->count == 0 || batch->count > STATION_READS_MAX_COUNT || batch->reads == NULL) {
+        return 0; /* not a well-formed batch: see station_reads_t's own doc comment */
+    }
+
+    size_t total = (size_t)STATION_READS_HEADER_BYTES +
+                   (size_t)batch->count * STATION_READS_ENTRY_BYTES;
+    if (out_cap < total) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    *p++ = batch->count;
+    *p++ = batch->clock_trusted ? 1 : 0;
+    for (uint8_t i = 0; i < batch->count; i++) {
+        for (int j = 0; j < STATION_READS_TAG_BYTES; j++) {
+            *p++ = batch->reads[i].tag[j];
+        }
+        p = put_u32le(p, batch->reads[i].epoch);
+    }
+
+    return (size_t)(p - out);
+}
+
 bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
 {
     if (len != STATION_ARM_PAYLOAD_BYTES || payload == NULL || out == NULL) {

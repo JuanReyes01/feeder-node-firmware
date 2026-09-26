@@ -150,6 +150,13 @@
 #endif
 #endif /* STATION_LINK_WIFI */
 
+/* The ESP-NOW/USB-gateway station-link build. Also additive, same rule as
+ * STATION_LINK_WIFI above: the default build is untouched, and this is a
+ * third alternative to it, not a replacement -- see this file's own header
+ * comment. No new includes are needed here: trigger_link.h, link_frame.h
+ * and cobs.h are already included above, and this build reuses all three
+ * exactly as the trigger link itself already does. */
+
 static const char *TAG = "reader";
 
 #define NODE_ID          1
@@ -160,6 +167,19 @@ static const char *TAG = "reader";
 static uint8_t release_mac[TRIGGER_LINK_MAC_BYTES];
 static bool paired = false;
 static peer_liveness_t release_liveness;
+
+#ifdef STATION_LINK_GATEWAY
+/* The gateway this build's station link rides -- discovered the same way
+ * release_mac above is (a broadcast probe, then whoever answers), tracked
+ * with its own peer_liveness_t rather than reusing release_liveness: the
+ * two peers are unrelated, and a gateway going quiet must never be
+ * confused with a release going quiet (or vice versa) by check_release_
+ * liveness() below, which only ever looks at release_liveness. See
+ * discover_gateway()'s and maybe_ping_for_gateway()'s own comments. */
+static uint8_t gateway_mac[TRIGGER_LINK_MAC_BYTES];
+static bool gateway_paired = false;
+static peer_liveness_t gateway_liveness;
+#endif /* STATION_LINK_GATEWAY */
 
 /* When the tag was parsed. The number that matters is from here to the
  * release's confirmation: everything the animal's presence has to outlast. */
@@ -306,6 +326,22 @@ static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
 
+#ifdef STATION_LINK_GATEWAY
+/* The one forward declaration in this file. dispatch_station_frame() is
+ * defined much further down, next to the other station-link transports'
+ * own dispatch call sites (its own header comment explains why: "so both
+ * transports... run the exact same dispatch"), and moving it up here would
+ * separate it from them for no reason. service_the_link() below is the
+ * ONE place a STATION_LINK_GATEWAY build calls it from -- an already-
+ * decoded LINK_MSG_STATION_DOWNLINK payload IS a station-protocol
+ * link_frame_t, ready for the same dispatch every other transport already
+ * uses, and this build's own single tag-reading task -- unlike
+ * STATION_LINK_WIFI's separate station_link_task() -- has no second
+ * FreeRTOS context to hand it to first, so there is no queue to cross and
+ * nothing to wait for definition-order elsewhere in the file. */
+static void dispatch_station_frame(const link_frame_t *frame);
+#endif /* STATION_LINK_GATEWAY */
+
 #ifdef STATION_LINK_WIFI
 /* Everything below is owned by exactly one of two contexts, never both:
  * the loop in station_link_task() below, or apps/reader/main.c's own
@@ -404,6 +440,50 @@ static void discover_release(void)
     }
 }
 
+#ifdef STATION_LINK_GATEWAY
+/* Same shape as discover_release() above, deliberately: a broadcast probe,
+ * whoever answers is the peer, no MAC copied by hand -- but a DIFFERENT
+ * message pair (LINK_MSG_GATEWAY_HELLO / LINK_MSG_GATEWAY_PRESENT), never
+ * PING/RELEASE_STATE. That is the whole safety argument this file's header
+ * comment and link_frame.h's own comment on these four message types make:
+ * a release's switch has no case for GATEWAY_HELLO (falls through to its
+ * own `default:`, logged and ignored) and apps/gateway/main.c never
+ * implements a case for PING -- so a reader running this build can never
+ * pair its "fire the net" role with the box bridging its station traffic,
+ * whichever one answers first on a shared channel. */
+static void discover_gateway(void)
+{
+    for (int attempt = 0; attempt < 10 && !gateway_paired; attempt++) {
+        trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_GATEWAY_HELLO, NULL, 0);
+
+        trigger_link_rx_t rx;
+        if (!trigger_link_receive(&rx, 500)) {
+            continue;
+        }
+
+        link_frame_t frame;
+        if (link_frame_decode(rx.raw, rx.len, &frame) &&
+            frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
+            memcpy(gateway_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+            gateway_paired = true;
+            peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
+            ESP_LOGI(TAG, "found gateway %02X:%02X:%02X:%02X:%02X:%02X",
+                     gateway_mac[0], gateway_mac[1], gateway_mac[2],
+                     gateway_mac[3], gateway_mac[4], gateway_mac[5]);
+        }
+    }
+
+    if (!gateway_paired) {
+        /* Not fatal: send_station_frame() below simply drops every station
+         * uplink until a gateway is found -- the same "nothing to send to
+         * yet" tolerance the Wi-Fi build already has while its own TCP
+         * socket is disconnected. maybe_ping_for_gateway() keeps retrying
+         * in the background, same cadence as maybe_ping_for_release(). */
+        ESP_LOGW(TAG, "no gateway answered: station uplinks will be dropped until one is found");
+    }
+}
+#endif /* STATION_LINK_GATEWAY */
+
 /* Returns whether FIRE was actually sent. This is *not* whether a capture
  * happened -- ESP-NOW send is not delivery, and delivery is not proof the
  * servo moved. Sending FIRE only starts a pending_capture; whether it
@@ -467,7 +547,7 @@ static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
 #define STATION_BAUD       115200
 #define STATION_RX_CHUNK   64
 
-#ifndef STATION_LINK_WIFI
+#if !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
 static void station_uart_init(void)
 {
     const uart_config_t config = {
@@ -491,17 +571,20 @@ static void station_uart_init(void)
 /* Installed via esp_log_set_vprintf() so every ESP_LOGx call in this build
  * becomes a no-op instead of a write to UART0. See station_uart_init()'s
  * comment for why the two cannot share the wire. Neither this function nor
- * station_uart_init() above has a caller in a STATION_LINK_WIFI build --
- * UART0 stays the console the whole time -- so both are compiled out
- * entirely rather than left as dead code a stray build flag might still
- * warn about. */
+ * station_uart_init() above has a caller in a STATION_LINK_WIFI or
+ * STATION_LINK_GATEWAY build -- UART0 stays the console the whole time in
+ * both, since neither puts the framed protocol there (Wi-Fi carries it over
+ * TCP; the gateway build carries it over ESP-NOW to apps/gateway/main.c
+ * instead -- see send_station_frame()'s own STATION_LINK_GATEWAY branch) --
+ * so both are compiled out entirely rather than left as dead code a stray
+ * build flag might still warn about. */
 static int silence_console_logging(const char *fmt, va_list args)
 {
     (void)fmt;
     (void)args;
     return 0;
 }
-#endif /* STATION_LINK_WIFI */
+#endif /* !STATION_LINK_WIFI && !STATION_LINK_GATEWAY */
 
 static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t payload_len)
 {
@@ -524,6 +607,23 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
         return; /* cannot happen with this file's own fixed-size payloads */
     }
 
+#ifdef STATION_LINK_GATEWAY
+    /* No COBS here, by design: this hop is ESP-NOW, which already delivers
+     * whole packets, not a byte stream -- see components/cobs's own header
+     * comment for why COBS exists at all ("fine over ESP-NOW... but not
+     * over USB-CDC"). raw/raw_len, untouched, becomes the outer
+     * LINK_MSG_STATION_UPLINK envelope's payload; apps/gateway/main.c is
+     * the one that re-applies COBS, on its OWN USB hop to the station --
+     * see this file's header comment ("COBS belongs only on the USB hop")
+     * and gateway_route.h's for the full argument. If no gateway has ever
+     * answered discover_gateway(), there is nowhere to send this: dropped,
+     * same tolerance the Wi-Fi branch below already has while its own TCP
+     * socket is disconnected -- the next periodic frame (HEARTBEAT) catches
+     * up once one is found. */
+    if (gateway_paired) {
+        trigger_link_send(gateway_mac, LINK_MSG_STATION_UPLINK, raw, (uint8_t)raw_len);
+    }
+#else /* !STATION_LINK_GATEWAY */
     uint8_t encoded[COBS_MAX_ENCODED_BLOCK_BYTES];
     size_t encoded_len = cobs_encode(raw, raw_len, encoded, sizeof(encoded));
     if (encoded_len == 0) {
@@ -550,7 +650,8 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
     uart_write_bytes(STATION_UART, (const char *)encoded, encoded_len);
     const uint8_t delimiter = COBS_DELIMITER;
     uart_write_bytes(STATION_UART, (const char *)&delimiter, 1);
-#endif
+#endif /* STATION_LINK_WIFI */
+#endif /* !STATION_LINK_GATEWAY */
 }
 
 #ifdef STATION_LINK_WIFI
@@ -609,20 +710,46 @@ static void station_link_task(void *arg)
         int64_t now = esp_timer_get_time();
 
         if (station_link_state_is_connected(&station_link)) {
+            /* Real bug, fixed here: this used to be gated on
+             * station_link_state_is_connected() alone, and a link that was
+             * genuinely working -- heartbeats landing, zero decode errors --
+             * was being closed and redialled on a fixed schedule regardless.
+             * is_usable() answers a different, continuous question ("has
+             * this socket actually proven itself recently") from a
+             * completely different kind of evidence (station_link_state_
+             * mark_activity(), called below only on a send/recv that moved
+             * real bytes) -- never from how long the phase has merely been
+             * CONNECTED. See components/station_link_state's own header
+             * comment and test_a_long_connected_link_with_steady_activity_
+             * stays_usable_for_a_long_time for the mutation this line
+             * exists to fail. */
+            if (!station_link_state_is_usable(&station_link, now)) {
+                close(station_socket_fd);
+                station_socket_fd = -1;
+                station_link_state_note_disconnected(&station_link, now);
+                ESP_LOGW(TAG, "station link: no activity for over %d s, treating as dead",
+                         (int)(STATION_LINK_STALE_TIMEOUT_US / 1000000));
+                continue;
+            }
+
             station_tx_item_t tx;
             bool broke = false;
+            const char *broke_reason = "";
             while (xQueueReceive(station_tx_queue, &tx, 0) == pdTRUE) {
                 int sent = send(station_socket_fd, tx.buf, tx.len, 0);
                 if (sent < 0) {
                     broke = true;
+                    broke_reason = "send() failed";
                     break;
                 }
+                station_link_state_mark_activity(&station_link, now);
             }
 
             if (!broke) {
                 uint8_t chunk[64];
                 int n = recv(station_socket_fd, chunk, sizeof(chunk), 0); /* bounded by SO_RCVTIMEO below */
                 if (n > 0) {
+                    station_link_state_mark_activity(&station_link, now);
                     for (int i = 0; i < n; i++) {
                         station_rx_item_t item;
                         if (cobs_stream_feed(&station_rx_stream, chunk[i], item.buf, sizeof(item.buf), &item.len)) {
@@ -631,8 +758,10 @@ static void station_link_task(void *arg)
                     }
                 } else if (n == 0) {
                     broke = true; /* orderly close from the station's end */
+                    broke_reason = "recv() returned 0 (peer closed)";
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT) {
                     broke = true; /* a real socket error, not just the recv() timeout */
+                    broke_reason = strerror(errno);
                 }
             }
 
@@ -640,7 +769,11 @@ static void station_link_task(void *arg)
                 close(station_socket_fd);
                 station_socket_fd = -1;
                 station_link_state_note_disconnected(&station_link, esp_timer_get_time());
-                ESP_LOGW(TAG, "station link: connection lost, backing off");
+                /* The reason is worth keeping in the log, not just "lost":
+                 * without it, telling a real socket failure apart from
+                 * whatever caused the churn this component's own is_usable()
+                 * split was written to fix takes a fresh capture every time. */
+                ESP_LOGW(TAG, "station link: connection lost (%s), backing off", broke_reason);
             }
             continue; /* recv()'s own SO_RCVTIMEO paces this loop; no extra delay needed */
         }
@@ -694,11 +827,26 @@ static void station_link_task(void *arg)
          * write() buffers locally and "succeeds", and lwIP's own unacked-
          * segment retransmission timeout is minutes, not seconds. TCP
          * keepalive makes the OS itself notice within tens of seconds
-         * instead, and surfaces it to this loop as a recv()/send() error,
-         * exactly like any other broken connection. */
+         * instead, and surfaces it to this loop as a recv()/send() error
+         * (ECONNABORTED, per lwIP's own err_to_errno() table -- not the
+         * plain recv()-timeout errno this loop already treats as benign),
+         * exactly like any other broken connection.
+         *
+         * 30 s idle, one probe every 10 s, three tries: a real silence has
+         * to last a full 60 s before this fires at all, deliberately no
+         * tighter than STATION_LINK_STALE_TIMEOUT_US
+         * (components/station_link_state) -- the two are two independent
+         * backstops for the same failure (an unresponsive peer), not a
+         * schedule either one should race. A previous, tighter setting
+         * here (10 s idle) was one of the suspects investigated for a real
+         * churn bug (a healthy link being redialled every ~15 s); the
+         * actual cause turned out to be is_usable() not existing yet, not
+         * this constant, but 30 s idle is the more defensible choice
+         * regardless -- a wireless link can have a genuinely quiet ten
+         * seconds without being dead. */
         int keepalive = 1;
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-        int keepidle = 10, keepintvl = 5, keepcnt = 3;
+        int keepidle = 30, keepintvl = 10, keepcnt = 3;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
@@ -712,6 +860,12 @@ static void station_link_task(void *arg)
         station_socket_fd = fd;
         cobs_stream_init(&station_rx_stream);
         station_link_state_note_connected(&station_link);
+        /* The handshake completing is itself real evidence the station is
+         * there -- without this, is_usable() would read this brand new
+         * connection as immediately stale (no activity ever marked) until
+         * its first real send or recv, up to STATION_HEARTBEAT_PERIOD_MS
+         * later. See station_link_state_mark_activity()'s own comment. */
+        station_link_state_mark_activity(&station_link, esp_timer_get_time());
         ESP_LOGI(TAG, "station link: TCP connected to %s:%d", STATION_HOST_IP, (int)STATION_HOST_PORT);
     }
 }
@@ -1414,6 +1568,15 @@ static void service_the_link(void)
             peer_liveness_mark_contact(&release_liveness, rx.received_us);
         }
 
+#ifdef STATION_LINK_GATEWAY
+        if (gateway_paired && memcmp(rx.peer, gateway_mac, TRIGGER_LINK_MAC_BYTES) == 0) {
+            /* Same rule as release_liveness above, the gateway's own
+             * direction: any frame from it is proof of contact, not only a
+             * reply to a keepalive HELLO. */
+            peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
+        }
+#endif /* STATION_LINK_GATEWAY */
+
         if (frame.msg_type == LINK_MSG_FIRED) {
             if (pending_capture_on_fired(&capture) == PENDING_CAPTURE_CONFIRMED) {
                 /* Only now is the trap genuinely fired: the release
@@ -1472,6 +1635,40 @@ static void service_the_link(void)
                 apply_release_state(frame.payload[0]);
             }
         }
+#ifdef STATION_LINK_GATEWAY
+        else if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
+            if (!gateway_paired) {
+                /* Same "pairing is not a boot-time event" reasoning as
+                 * LINK_MSG_RELEASE_STATE above: discover_gateway() only
+                 * listens for five seconds at boot. */
+                memcpy(gateway_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+                gateway_paired = true;
+                peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
+                ESP_LOGI(TAG, "found gateway %02X:%02X:%02X:%02X:%02X:%02X",
+                         gateway_mac[0], gateway_mac[1], gateway_mac[2],
+                         gateway_mac[3], gateway_mac[4], gateway_mac[5]);
+            }
+            /* else: already paired -- this function's own top already
+             * covered liveness, and GATEWAY_PRESENT carries no state to
+             * mirror (empty payload, existence is the whole message). */
+        } else if (frame.msg_type == LINK_MSG_STATION_DOWNLINK) {
+            /* The payload IS an entire station-protocol link_frame_t, byte
+             * for byte what apps/gateway/main.c read off its own USB-serial
+             * COBS stream and never interpreted -- see link_frame.h's own
+             * comment on this message type. Decoding it here, then handing
+             * it to dispatch_station_frame(), is exactly what
+             * service_station_link()'s other two variants (the UART COBS
+             * loop, and STATION_LINK_WIFI's queue drain) already do with
+             * their own already-framed bytes: same frames, same dispatch,
+             * different transport underneath. A payload that fails to
+             * decode as a v1 link_frame_t is dropped, the same as either of
+             * those two transports would drop a corrupt block. */
+            link_frame_t station_frame;
+            if (link_frame_decode(frame.payload, frame.payload_len, &station_frame)) {
+                dispatch_station_frame(&station_frame);
+            }
+        }
+#endif /* STATION_LINK_GATEWAY */
     }
 }
 
@@ -1545,6 +1742,29 @@ static void check_release_liveness(void)
     ESP_LOGW(TAG, "release stopped answering: no longer paired");
 }
 
+#ifdef STATION_LINK_GATEWAY
+/* Same "ask on every pass, act on true" shape as check_release_liveness()
+ * above, for the gateway instead of the release. Deliberately does NOT call
+ * send_fault(): there would be nowhere for that uplink to go -- the
+ * gateway IS the station uplink's own transport, so losing it is exactly
+ * the one condition this build cannot report to the station it is trying
+ * to report to. See discover_gateway()'s own comment: send_station_frame()
+ * already drops uplinks honestly while gateway_paired is false, and this
+ * function's only job is to make that flag go false again once the
+ * gateway genuinely stops answering, so a stale MAC is not kept forever. */
+static void check_gateway_liveness(void)
+{
+    if (!gateway_paired) {
+        return;
+    }
+    if (peer_liveness_is_alive(&gateway_liveness, esp_timer_get_time())) {
+        return;
+    }
+    gateway_paired = false;
+    ESP_LOGW(TAG, "gateway stopped answering: station uplinks will be dropped until one is found again");
+}
+#endif /* STATION_LINK_GATEWAY */
+
 /* Polled once per loop pass, same "ask on every pass, act on true" shape as
  * check_pending_capture_timeout() and check_release_liveness() above. This
  * is the flush trigger the tag-read loop's own reads_batch_add() calls
@@ -1590,6 +1810,31 @@ static void maybe_ping_for_release(void)
         trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
     }
 }
+
+#ifdef STATION_LINK_GATEWAY
+/* Same shape as maybe_ping_for_release() above, its own timer kept
+ * completely separate (a gateway rediscovery attempt must never share a
+ * cadence with, or be skipped because of, a release one -- the two links
+ * are unrelated) -- GATEWAY_HELLO doubles as both the discovery probe and
+ * the paired keepalive, the same way PING does for the release above. */
+static void maybe_ping_for_gateway(void)
+{
+    static int64_t last_ping_us = 0;
+
+    const int64_t now = esp_timer_get_time();
+    const uint32_t period_ms = gateway_paired ? PEER_LIVENESS_KEEPALIVE_PERIOD_MS : REDISCOVER_EVERY_MS;
+    if (last_ping_us != 0 && (uint32_t)((now - last_ping_us) / 1000) < period_ms) {
+        return;
+    }
+    last_ping_us = now;
+
+    if (gateway_paired) {
+        trigger_link_send(gateway_mac, LINK_MSG_GATEWAY_HELLO, NULL, 0);
+    } else {
+        trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_GATEWAY_HELLO, NULL, 0);
+    }
+}
+#endif /* STATION_LINK_GATEWAY */
 
 /* Forwards a DISARM downlink to the paired release over the trigger link --
  * see this file's header comment for why this must be real. If no release
@@ -1722,6 +1967,20 @@ static void service_station_link(void)
         }
         dispatch_station_frame(&frame);
     }
+}
+#elif defined(STATION_LINK_GATEWAY)
+/* A no-op for this transport, deliberately: a LINK_MSG_STATION_DOWNLINK
+ * frame is already decoded and dispatched inline, the moment
+ * service_the_link() drains it off the trigger link's own shared rx_queue
+ * -- see that function's own STATION_LINK_GATEWAY branch. A second drain
+ * here would be reading from the same queue a second time per loop pass,
+ * racing service_the_link() for frames that already have exactly one
+ * consumer. reader_main()'s main loop still calls this function every
+ * pass, unconditionally -- keeping it present, rather than wrapping its
+ * one call site in its own new #ifdef chain, is what lets every transport
+ * share that one call site. */
+static void service_station_link(void)
+{
 }
 #else
 /* Drains whatever the station has sent, with no wait, from the loop -- same
@@ -2113,17 +2372,25 @@ void reader_main(void)
      * gets silenced. STATION_LINK_WIFI never puts the framed protocol on
      * UART0 at all -- the console is free for the whole life of that build,
      * bring-up diagnostics included, so it is exempted from the silence
-     * below the same way READER_KEEP_LOGS and READER_DIAG already are. */
-#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG) && !defined(STATION_LINK_WIFI)
+     * below the same way READER_KEEP_LOGS and READER_DIAG already are.
+     * STATION_LINK_GATEWAY gets the same exemption, for the same reason:
+     * this build's own station traffic never touches UART0 either -- it
+     * rides ESP-NOW to apps/gateway/main.c instead (send_station_frame()'s
+     * own STATION_LINK_GATEWAY branch), and it is that OTHER board's UART0,
+     * not this one's, that must stay free of console output. */
+#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG) && !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
     esp_log_set_vprintf(silence_console_logging);
 #endif
-#if !defined(READER_DIAG) && !defined(STATION_LINK_WIFI)
+#if !defined(READER_DIAG) && !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
     target_list_init(&targets);
     pending_capture_init(&capture);
     peer_liveness_init(&release_liveness);
+#ifdef STATION_LINK_GATEWAY
+    peer_liveness_init(&gateway_liveness);
+#endif
     reads_batch_init(&reads_batch);
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
@@ -2168,6 +2435,9 @@ void reader_main(void)
      * up yet. */
     restore_targets_from_nvs();
     discover_release();
+#ifdef STATION_LINK_GATEWAY
+    discover_gateway();
+#endif
 
 #if defined(STATION_LINK_WIFI) && !defined(READER_DIAG)
     /* After trigger_link_init(), never before: that call is what already
@@ -2194,11 +2464,17 @@ void reader_main(void)
          * it should have won. See each function's own doc comment. */
         check_pending_capture_timeout();
         check_release_liveness();
+#ifdef STATION_LINK_GATEWAY
+        check_gateway_liveness();
+#endif
         /* No ordering requirement against the two checks above -- this is
          * the station uplink's own timer, independent of the trigger link
          * both of them watch. */
         check_reads_batch_timeout();
         maybe_ping_for_release();
+#ifdef STATION_LINK_GATEWAY
+        maybe_ping_for_gateway();
+#endif
 #ifndef READER_DIAG
         service_station_link();
         maybe_send_heartbeat();

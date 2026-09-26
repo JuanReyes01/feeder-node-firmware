@@ -64,6 +64,16 @@ esp_err_t trigger_link_init(uint16_t node_id)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    /* Pin the radio to TRIGGER_LINK_CHANNEL explicitly rather than trusting
+     * whatever channel esp_wifi_start() happens to default to -- see this
+     * header's own comment for why every board that never joins a Wi-Fi
+     * access point must agree on one, named channel. A STATION_LINK_WIFI
+     * reader immediately gives this up the moment it associates (the Wi-Fi
+     * driver's own "Home Channel" rule hands priority to the AP), which is
+     * exactly the situation apps/reader/main.c's Wi-Fi event handler exists
+     * to detect. */
+    ESP_ERROR_CHECK(esp_wifi_set_channel(TRIGGER_LINK_CHANNEL, WIFI_SECOND_CHAN_NONE));
+
     ESP_ERROR_CHECK(esp_now_init());
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_receive));
 
@@ -88,9 +98,27 @@ static esp_err_t ensure_peer(const uint8_t peer[TRIGGER_LINK_MAC_BYTES])
 
     esp_now_peer_info_t info = {0};
     memcpy(info.peer_addr, peer, TRIGGER_LINK_MAC_BYTES);
-    info.channel = 0; /* whatever channel we are already on */
+    /* channel = 0: esp_now_peer_info_t's own field doc -- "use the current
+     * channel which station or softap is on". That is exactly the coupling
+     * this project's TRIGGER_LINK_CHANNEL exists to make safe: this board's
+     * "current channel" is pinned there at boot (trigger_link_init() above)
+     * for any board that never joins a Wi-Fi access point, which is BOTH
+     * boards in the USB-serial station-link build and always the release
+     * board. A reader built with STATION_LINK_WIFI gives this up the moment
+     * it associates -- its current channel becomes the AP's from that first
+     * connection onward, not only from some later change -- and the release
+     * has no Wi-Fi, so no way to follow it there. See trigger_link.h's own
+     * header comment and apps/reader/main.c's STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH
+     * for how that specific board detects losing this. */
+    info.channel = 0;
     info.ifidx = WIFI_IF_STA;
-    info.encrypt = false; /* pairing and encryption come next in P1 */
+    /* No ESP-NOW encryption: this payload is public feeder-visit data on a
+     * small, private field-station network, and the project decided the
+     * complexity is not worth it -- messages.md's own line claiming
+     * encryption here is being corrected elsewhere; this file's actual
+     * behaviour (encrypt = false) already matches that decision and is not
+     * changing. */
+    info.encrypt = false;
 
     return esp_now_add_peer(&info);
 }

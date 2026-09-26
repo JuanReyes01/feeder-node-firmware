@@ -5,6 +5,33 @@
  *
  * Received frames are queued rather than handled in the radio callback, so the
  * application decides when to act and the callback stays short.
+ *
+ * One radio, one channel, both devices on it. ESP-NOW's own peer channel
+ * field (esp_now_peer_info_t::channel) is left at 0 in trigger_link_send()
+ * below -- "use the current channel" -- so both boards ride whatever
+ * channel their Wi-Fi radio is presently on: Espressif's own esp_now.h
+ * comment ("If the value is 0, use the current channel which station or
+ * softap is on") and the ESP-IDF Wi-Fi driver overview's "Home Channel"
+ * section agree there is no per-peer channel to configure independently of
+ * the radio's one, whole-device setting. TRIGGER_LINK_CHANNEL below is this
+ * project's explicit answer to "which channel is that, then": every board
+ * that never joins a Wi-Fi access point (apps/release always; apps/reader
+ * in its default USB-serial build) pins its radio here at boot, rather than
+ * leaving it to whatever the driver's own hardware default happens to be.
+ *
+ * A reader built with STATION_LINK_WIFI associates with a real access
+ * point to reach the station, and once associated, the AP's channel wins:
+ * the Wi-Fi driver's own "Home Channel" rule states plainly that an
+ * associated station's channel has priority over anything set here before
+ * association. That reader can no longer promise to stay on
+ * TRIGGER_LINK_CHANNEL -- only the access point's own configuration can
+ * keep it there. See apps/reader/main.c's own Wi-Fi event handler
+ * (STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH) for how a reader detects
+ * losing that channel, and this project's own deployment note: **the
+ * access point serving a Wi-Fi-linked reader must have its channel fixed to
+ * TRIGGER_LINK_CHANNEL, with auto-channel-selection turned off** -- an AP
+ * free to pick or change its own channel can silently strand the trigger
+ * link on a release board that has no way to follow it.
  */
 #ifndef TRIGGER_LINK_H
 #define TRIGGER_LINK_H
@@ -14,6 +41,10 @@
 
 #include "esp_err.h"
 #include "link_frame.h"
+
+#ifndef TRIGGER_LINK_CHANNEL
+#define TRIGGER_LINK_CHANNEL 1
+#endif
 
 #define TRIGGER_LINK_MAC_BYTES 6
 

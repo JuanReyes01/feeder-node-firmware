@@ -1,20 +1,26 @@
-/* One repository, two binaries.
+/* One repository, three binaries.
  *
- * Both apps are compiled into both images and this picks the entry point at
- * build time, which keeps the ESP-IDF build simple: one project, one CMake
- * target, and the only difference between the two devices is a flag in
- * platformio.ini.
+ * All three apps are compiled into every image and this picks the entry
+ * point at build time, which keeps the ESP-IDF build simple: one project,
+ * one CMake target, and the only difference between the boards is a flag
+ * in platformio.ini.
  *
- *   pio run -e reader   -> device 1, the RFID reader
- *   pio run -e release  -> device 2, the servo
+ *   pio run -e reader          -> device 1, the RFID reader
+ *   pio run -e release         -> device 2, the servo
+ *   pio run -e gateway         -> device 3, the ESP-NOW/USB-serial bridge
+ *   pio run -e reader_gateway  -> device 1, station link over the gateway
+ *                                  above instead of Wi-Fi or USB-serial
  */
 void reader_main(void);
 void release_main(void);
+void gateway_main(void);
 
 void app_main(void)
 {
 #ifdef APP_RELEASE
     release_main();
+#elif defined(APP_GATEWAY)
+    gateway_main();
 #else
     reader_main();
 #endif

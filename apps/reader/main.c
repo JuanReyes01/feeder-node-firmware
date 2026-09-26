@@ -567,10 +567,10 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
  * FeatherWing's SD card"). Pins overridable from the build the same way
  * every other pin in this file is.
  *
- * The line format -- "tag,epoch_utc,clock_trusted\n" -- is
- * components/sd_record's job, host-tested on its own; see that header for
- * the CSV columns and the argument for each one. This section is only the
- * bus, the mount, and the file.
+ * The line format -- "tag,timestamp_utc,clock_trusted\n", timestamp_utc
+ * rendered as ISO-8601 UTC -- is components/sd_record's job, host-tested on
+ * its own; see that header for the CSV columns and the argument for each
+ * one. This section is only the bus, the mount, and the file.
  *
  * ---- Where the write sits, and why -------------------------------------
  *
@@ -640,9 +640,31 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
  *     is there; there is never a question of which files are new.
  *   - The header line is written exactly once, only when the file does not
  *     already exist -- so restarting a node whose card already has data on
- *     it never duplicates the header partway through. */
+ *     it never duplicates the header partway through.
+ *
+ * ---- A card already holding rows in the old (epoch_utc) format ---------
+ *
+ * This filename carries the CSV format's own version: switching
+ * timestamp_utc from a raw epoch to ISO-8601 changes what the second column
+ * means, and appending new-format rows after old ones under the SAME
+ * filename would leave a single header ("tag,epoch_utc,clock_trusted")
+ * silently describing two different row shapes -- exactly the "mid-file
+ * header change would be a mess for whoever parses it" problem this format
+ * is required to avoid, just pushed one layer down into rows that no longer
+ * match their own header instead of a second header line appearing.
+ * Rewriting a card's existing history in place is not something this
+ * firmware attempts: it would mean reading the whole file back over the SPI
+ * bus, at boot, on hardware with no malloc budget for buffering an unknown
+ * number of old rows -- real risk for no benefit, since the old file is
+ * already a complete, self-consistent, honestly-labelled record on its own
+ * terms. So a card carrying old-format rows under tag_reads.csv keeps that
+ * file exactly as it is -- still valid, still openable, still correctly
+ * describing what it contains -- and this firmware starts a new file the
+ * moment it boots with the new format. Bumping the filename, not the
+ * content, is the one-line fix that keeps every file's header true for
+ * every row in it. */
 #define SD_MOUNT_POINT "/sdcard"
-#define SD_RECORD_PATH SD_MOUNT_POINT "/tag_reads.csv"
+#define SD_RECORD_PATH SD_MOUNT_POINT "/tag_reads_v2.csv"
 
 static sdmmc_card_t *sd_card = NULL;
 static FILE *sd_file = NULL;

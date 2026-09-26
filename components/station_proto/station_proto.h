@@ -118,6 +118,29 @@
  * a value, never renumber one already sent by a fielded node. */
 #define STATION_FAULT_TARGET_LIST_TOO_LARGE   6
 
+/* An eighth cause, added alongside the Wi-Fi station link
+ * (apps/reader/main.c's STATION_LINK_WIFI build): the reader's own ESP-NOW
+ * trigger link and its Wi-Fi station-link association share one radio, and
+ * ESP-NOW rides whatever channel the radio is currently on (esp_now.h's own
+ * esp_now_peer_info_t::channel doc: "If the value is 0, use the current
+ * channel"). Once the reader associates with an access point, that channel
+ * is the AP's, not this node's to choose -- ESP-IDF's own "Home Channel"
+ * rule (api-guides/wifi-driver/overview.rst) makes the station's channel
+ * win outright. The release board never joins Wi-Fi, so its own ESP-NOW
+ * radio sits wherever components/trigger_link explicitly pinned it
+ * (TRIGGER_LINK_CHANNEL) and never moves again. If the AP is not fixed to
+ * that same channel -- or changes to a different one later, which
+ * WIFI_EVENT_HOME_CHANNEL_CHANGE reports but does not prevent -- the two
+ * boards end up transmitting ESP-NOW on different channels, and the espnow
+ * docs are explicit that this is one of the ways a send silently never
+ * arrives ("the channels of the devices are not the same"), not something
+ * that returns an error either side can see on its own. Reported the
+ * instant apps/reader/main.c's Wi-Fi event handler sees a home channel that
+ * does not match TRIGGER_LINK_CHANNEL, rather than waiting for
+ * peer_liveness's own silence-based timeout to notice the same fault by a
+ * slower, less specific route. */
+#define STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH 7
+
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
  * clock_epoch(4), clock_source(1), targets_version(2), reads_today(2),
@@ -409,6 +432,23 @@ void station_node_state_mark_armed(station_node_state_t *st);
 void station_node_state_mark_fault(station_node_state_t *st);
 
 bool station_node_state_is_armed(const station_node_state_t *st);
+
+/* The one gate apps/reader/main.c's tag-read loop applies before asking the
+ * release to fire: armed, and the tag matches this node's own committed
+ * target list. Pulled out of that loop -- which is ESP-IDF app code and
+ * cannot be host-tested on its own -- so this exact decision is, instead of
+ * only being read here.
+ *
+ * A station-link parameter is deliberately absent from this signature, not
+ * merely unused: messages.md's reliability section is explicit --
+ * "if the link is down, an armed trap stays armed and keeps working" -- and
+ * the Wi-Fi/TCP station link this project added alongside this function
+ * (apps/reader/main.c's STATION_LINK_WIFI build) is exactly the kind of
+ * thing a later change might be tempted to thread in here as "only fire if
+ * we can also report it". See
+ * test_armed_and_matched_fires_with_no_station_link_state_involved for the
+ * mutation that guards against that. */
+bool station_should_attempt_fire(const station_node_state_t *st, bool target_match);
 
 /* The physical reset: what a person does at the trap after removing the
  * animal, or after checking whatever a FAULT report meant on the ground,

@@ -217,6 +217,11 @@ bool station_node_state_is_armed(const station_node_state_t *st)
     return st->state == STATION_STATE_ARMED;
 }
 
+bool station_should_attempt_fire(const station_node_state_t *st, bool target_match)
+{
+    return station_node_state_is_armed(st) && target_match;
+}
+
 void station_msg_id_seq_init(station_msg_id_seq_t *seq)
 {
     seq->next_id = 1; /* see the header comment: 0 reads as "unset" */

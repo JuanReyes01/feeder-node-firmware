@@ -817,6 +817,48 @@ static void test_reset_returns_a_faulted_trap_to_idle(void)
     TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
 }
 
+/* ---- station_should_attempt_fire: the fire gate, pulled out of
+ * apps/reader/main.c's tag-read loop so it can be host-tested -----------
+ *
+ * messages.md's reliability section: "if the link is down, an armed trap
+ * stays armed and keeps working." The Wi-Fi/TCP station link this project
+ * added alongside this function is exactly the kind of thing a later change
+ * might be tempted to gate firing on -- these tests exist to catch that. */
+
+/* Kill: an implementation that ANDs in some notion of "the station link is
+ * connected" -- easy to imagine adding once a Wi-Fi link exists to babysit
+ * -- makes this false instead of true, since nothing about a station link
+ * is constructed anywhere in this test. */
+static void test_armed_and_matched_fires_with_no_station_link_state_involved(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    TEST_ASSERT_TRUE(station_should_attempt_fire(&st, true));
+}
+
+/* Kill: an implementation that drops the armed check entirely (returns
+ * target_match unchanged) makes this true instead of false -- confirmed
+ * live. is_armed() is what gates the fire path (this file's own header
+ * comment); this wrapper must not lose that gate. */
+static void test_not_armed_never_fires_even_with_a_target_match(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    TEST_ASSERT_FALSE(station_should_attempt_fire(&st, true));
+}
+
+/* Kill: an implementation that drops the target_match check entirely
+ * (returns is_armed() unchanged) makes this true instead of false --
+ * confirmed live. An armed trap must still only fire at its own targets. */
+static void test_armed_but_no_target_match_does_not_fire(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    station_node_state_arm(&st);
+    TEST_ASSERT_FALSE(station_should_attempt_fire(&st, false));
+}
+
 /* ---- msg_id sequence ----------------------------------------------------- */
 
 static void test_msg_id_sequence_starts_at_one_and_increments(void)
@@ -888,6 +930,9 @@ int main(void)
     RUN_TEST(test_a_faulted_trap_cannot_be_re_armed_remotely);
     RUN_TEST(test_disarm_does_not_touch_a_faulted_trap);
     RUN_TEST(test_reset_returns_a_faulted_trap_to_idle);
+    RUN_TEST(test_armed_and_matched_fires_with_no_station_link_state_involved);
+    RUN_TEST(test_not_armed_never_fires_even_with_a_target_match);
+    RUN_TEST(test_armed_but_no_target_match_does_not_fire);
     RUN_TEST(test_msg_id_sequence_starts_at_one_and_increments);
     RUN_TEST(test_msg_id_sequence_wraps_like_any_uint16);
     return UNITY_END();

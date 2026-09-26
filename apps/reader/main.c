@@ -87,6 +87,7 @@
 #include "pcf8523.h"
 #include "peer_liveness.h"
 #include "pending_capture.h"
+#include "reads_batch.h"
 #include "rfid_frame.h"
 #include "sd_record.h"
 #include "station_proto.h"
@@ -116,6 +117,17 @@ static int64_t last_fire_us = 0;
  * the fix for the bug this repository's bench found: a capture used to be
  * reported the instant FIRE was sent, not when it was confirmed. */
 static pending_capture_t capture;
+
+/* Every tag this reader reads, batched for the READS (0x06) uplink -- not
+ * only the ones matching TARGET_TAG, closing the gap messages.md's own note
+ * on this message names directly: before this change, the uplink only ever
+ * mentioned a tag when it fired (send_captured() below). See
+ * components/reads_batch's own header comment for the flush rule (17 reads
+ * or 3 seconds, whichever comes first, or a clock_trusted change) and for
+ * why a reboot losing whatever this struct holds is accepted -- the SD
+ * record (sd_record_append() below) is independent and already has every
+ * read, written and fsync'd immediately. */
+static reads_batch_t reads_batch;
 
 /* A short, fixed bound on how much of a FIRE_FAILED reason (or any other
  * FAULT detail) this app forwards to the station -- generous for anything
@@ -553,6 +565,55 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
     send_station_frame(STATION_MSG_FAULT, payload, (uint8_t)len);
 }
 
+/* Turns whatever reads_batch currently holds into one READS uplink frame
+ * and sends it, then reads_batch_clear()s it. Called only from a flush
+ * signal (the three call sites below: 17 reads, a clock_trusted change, or
+ * the 3-second timer) -- never speculatively, so reads_batch's own count is
+ * always > 0 here and station_encode_reads() is never asked to encode an
+ * empty batch.
+ *
+ * reads_batch_entry_t and station_read_t are deliberately two distinct
+ * types with the same shape (see reads_batch.h's own comment on why that
+ * component does not include station_proto.h just to reuse one), so the
+ * entries are copied field by field here rather than reinterpreted through
+ * a pointer cast -- the same "no cast that assumes a layout" discipline
+ * station_proto.c's own header comment already applies to every multi-byte
+ * field on this wire.
+ *
+ * `reason` is diagnostic only: this phase's own acceptance test is a person
+ * watching a diag build's log, since the station cannot decode READS yet
+ * (phase 2 of this change, out of scope here) -- see this file's header
+ * comment. Logged through ESP_LOGI like every other line in this file, so
+ * it is silent on a real UART0-as-station-link build and visible on
+ * READER_DIAG/READER_KEEP_LOGS. */
+static void send_reads(const char *reason)
+{
+    station_read_t wire_reads[READS_BATCH_MAX_READS];
+    for (uint8_t i = 0; i < reads_batch.count; i++) {
+        memcpy(wire_reads[i].tag, reads_batch.entries[i].tag, RFID_TAG_BYTES);
+        wire_reads[i].epoch = reads_batch.entries[i].epoch;
+    }
+
+    const station_reads_t batch = {
+        .count = reads_batch.count,
+        .clock_trusted = reads_batch.clock_trusted,
+        .reads = wire_reads,
+    };
+
+    uint8_t payload[STATION_READS_MAX_PAYLOAD_BYTES];
+    size_t len = station_encode_reads(&batch, payload, sizeof(payload));
+    if (len == 0) {
+        return; /* cannot happen: reads_batch never opens a batch this encoder refuses */
+    }
+    send_station_frame(STATION_MSG_READS, payload, (uint8_t)len);
+
+    ESP_LOGI(TAG, "READS: flushed %u read%s (clock_trusted=%d, reason: %s)",
+             reads_batch.count, reads_batch.count == 1 ? "" : "s",
+             reads_batch.clock_trusted ? 1 : 0, reason);
+
+    reads_batch_clear(&reads_batch);
+}
+
 /* microSD over SPI (Adalogger FeatherWing): this reader's own raw record,
  * one line per tag read -- target or not -- independent of and underneath
  * the collapsed VISIT summary the radio will eventually carry. See this
@@ -974,6 +1035,22 @@ static void check_release_liveness(void)
     station_node_state_mark_fault(&node_state);
     send_fault(STATION_FAULT_RELEASE_UNREACHABLE, NULL, 0);
     ESP_LOGW(TAG, "release stopped answering: no longer paired");
+}
+
+/* Polled once per loop pass, same "ask on every pass, act on true" shape as
+ * check_pending_capture_timeout() and check_release_liveness() above. This
+ * is the flush trigger the tag-read loop's own reads_batch_add() calls
+ * cannot cover on their own: a batch holding one or two reads and then
+ * silence -- no 17th read, no clock_trusted change -- would otherwise wait
+ * forever for either. See components/reads_batch's own header comment for
+ * why this is measured from when the batch opened, not from the most
+ * recent read added to it. */
+static void check_reads_batch_timeout(void)
+{
+    if (!reads_batch_poll_timeout(&reads_batch, esp_timer_get_time())) {
+        return;
+    }
+    send_reads("3s timer");
 }
 
 /* Keeps the trigger link honest about whether a release is actually there.
@@ -1467,6 +1544,7 @@ void reader_main(void)
     station_node_state_init(&node_state);
     pending_capture_init(&capture);
     peer_liveness_init(&release_liveness);
+    reads_batch_init(&reads_batch);
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
      * station link nothing can send ARM -- so without this the servo can never
@@ -1520,6 +1598,10 @@ void reader_main(void)
          * it should have won. See each function's own doc comment. */
         check_pending_capture_timeout();
         check_release_liveness();
+        /* No ordering requirement against the two checks above -- this is
+         * the station uplink's own timer, independent of the trigger link
+         * both of them watch. */
+        check_reads_batch_timeout();
         maybe_ping_for_release();
 #ifndef READER_DIAG
         service_station_link();
@@ -1607,6 +1689,34 @@ void reader_main(void)
                  * of delaying FIRE. See sd_record_append()'s own section
                  * header comment for the full argument. */
                 sd_record_append(tag, read_epoch, read_epoch_trustworthy);
+
+                /* Same call site as sd_record_append() just above, and for
+                 * the same reason: every read the module reports enters the
+                 * batch, target or not, armed or not -- see reads_batch.h's
+                 * own header comment and this file's global reads_batch
+                 * declaration for why this closes the exact gap this change
+                 * exists to close (the uplink used to only ever mention a
+                 * tag via send_captured(), on a fire). This is otherwise a
+                 * SEPARATE path from the SD write above -- no shared state,
+                 * no shared buffer -- so a stalled or failed uplink batch can
+                 * never cost the SD record, and a degraded card (sd_present
+                 * latched false, above) never holds back the uplink either. */
+                reads_batch_add_result_t rb = reads_batch_add(
+                    &reads_batch, tag, read_epoch, read_epoch_trustworthy, tag_seen_us);
+                if (rb == READS_BATCH_REJECTED_TRUST_CHANGE) {
+                    /* The open batch's clock_trusted disagrees with this
+                     * read's own -- flush what is already there, under its
+                     * own honest flag, before this read can join anything.
+                     * See reads_batch_add_result_t's own doc comment: the
+                     * retry below always succeeds, since a batch this just
+                     * emptied has no flag left to disagree with. */
+                    send_reads("clock_trusted changed");
+                    rb = reads_batch_add(&reads_batch, tag, read_epoch,
+                                         read_epoch_trustworthy, tag_seen_us);
+                }
+                if (rb == READS_BATCH_FLUSH_COUNT) {
+                    send_reads("17 reads");
+                }
             }
         }
     }

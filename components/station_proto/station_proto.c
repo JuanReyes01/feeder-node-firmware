@@ -114,6 +114,33 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
     return true;
 }
 
+static uint16_t get_u16le(const uint8_t *in)
+{
+    return (uint16_t)(in[0] | ((uint16_t)in[1] << 8));
+}
+
+bool station_decode_set_targets(const uint8_t *payload, size_t len, station_set_targets_t *out)
+{
+    if (payload == NULL || out == NULL || len < STATION_SET_TARGETS_HEADER_BYTES) {
+        return false;
+    }
+    uint16_t targets_version = get_u16le(payload);
+    uint16_t seq = get_u16le(payload + 2);
+    uint16_t seq_total = get_u16le(payload + 4);
+    uint8_t count = payload[6];
+    size_t expected = (size_t)STATION_SET_TARGETS_HEADER_BYTES + (size_t)count * STATION_TAG_BYTES;
+    if (len != expected) {
+        return false;
+    }
+
+    out->targets_version = targets_version;
+    out->seq = seq;
+    out->seq_total = seq_total;
+    out->count = count;
+    out->tags = (count != 0) ? (payload + STATION_SET_TARGETS_HEADER_BYTES) : NULL;
+    return true;
+}
+
 bool station_decode_disarm(const uint8_t *payload, size_t len)
 {
     (void)payload;

@@ -193,6 +193,88 @@ static void test_disarm_rejects_a_payload_that_should_not_exist(void)
     TEST_ASSERT_FALSE(station_decode_disarm(stray, sizeof(stray)));
 }
 
+/* ---- SET_TARGETS: cross-implementation vectors, station's own encode_set_targets -
+ *
+ *   PYTHONPATH=src python3 - <<'PY'
+ *   from feeder_station.domain import payloads as p
+ *   tags = [bytes([0x03,0x84,0x19,0x9C,0x87,0xEC,0x06]), bytes([0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00])]
+ *   print([hex(x) for x in p.encode_set_targets(targets_version=9, tags=tags)[0]])
+ *   print([hex(x) for x in p.encode_set_targets(targets_version=3, tags=[])[0]])
+ *   PY
+ */
+
+/* targets_version=9, seq=0, seq_total=1, count=2, two real tags. */
+static const uint8_t SET_TARGETS_A[] = {
+    0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02,
+    0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,
+    0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+};
+
+/* targets_version=3, seq=0, seq_total=1, count=0 -- the station's own
+ * encoder for a deliberately empty list: still one real frame, never zero
+ * frames. */
+static const uint8_t SET_TARGETS_EMPTY[] = {0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+
+static void test_set_targets_decodes_a_real_single_part_list(void)
+{
+    station_set_targets_t st;
+    TEST_ASSERT_TRUE(station_decode_set_targets(SET_TARGETS_A, sizeof(SET_TARGETS_A), &st));
+    TEST_ASSERT_EQUAL_UINT16(9, st.targets_version);
+    TEST_ASSERT_EQUAL_UINT16(0, st.seq);
+    TEST_ASSERT_EQUAL_UINT16(1, st.seq_total);
+    TEST_ASSERT_EQUAL_UINT8(2, st.count);
+    TEST_ASSERT_NOT_NULL(st.tags);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(SET_TARGETS_A + 7, st.tags, 2 * STATION_TAG_BYTES);
+}
+
+static void test_set_targets_decodes_a_deliberately_empty_list(void)
+{
+    station_set_targets_t st;
+    TEST_ASSERT_TRUE(station_decode_set_targets(SET_TARGETS_EMPTY, sizeof(SET_TARGETS_EMPTY), &st));
+    TEST_ASSERT_EQUAL_UINT16(3, st.targets_version);
+    TEST_ASSERT_EQUAL_UINT16(1, st.seq_total);
+    TEST_ASSERT_EQUAL_UINT8(0, st.count);
+}
+
+/* Kill: dropping the length-matches-declared-count check (e.g. only
+ * checking `len >= STATION_SET_TARGETS_HEADER_BYTES`) accepts a payload one
+ * byte short of what its own count promises instead of refusing it --
+ * confirmed live. */
+static void test_set_targets_rejects_a_length_that_does_not_match_the_declared_count(void)
+{
+    station_set_targets_t st;
+    TEST_ASSERT_FALSE(station_decode_set_targets(SET_TARGETS_A, sizeof(SET_TARGETS_A) - 1, &st));
+}
+
+/* This guard is about SAFETY, not the boolean it returns: `payload[6]` (the
+ * count byte) is read before any length check, so a genuinely short
+ * `payload` -- `tiny` below is exactly 2 bytes, no headroom past it -- would
+ * be read three fields and a count byte past its own end without the
+ * `len < STATION_SET_TARGETS_HEADER_BYTES` floor.
+ *
+ * Kill: dropping that floor (keeping only the later `len != expected` check)
+ * was tried directly against this exact test. It reads out of bounds -- an
+ * ASan build would flag it -- but this repository's native test environment
+ * has no sanitizer wired in (no libasan runtime available in the sandbox
+ * this fix was built in either, confirmed while trying), so the read
+ * silently returns whatever byte sits past `tiny` in memory as `count`, and
+ * because `expected = 7 + count * 7` can never equal `len == 2` for ANY
+ * count value, `len != expected` still happens to return the right FALSE by
+ * coincidence, not because the bug was caught -- the mutation does not
+ * observably kill this test in a plain (non-sanitized) run. This is an
+ * honest limit of what this test can prove here: it protects against the
+ * class of caller that passes an honestly short buffer, not because a
+ * failing assertion would catch the mutation, but because the guard itself
+ * is still in place. Anyone re-verifying this should rebuild `native` with
+ * `-fsanitize=address` (or run under valgrind) before trusting this
+ * function against attacker-controlled or truncated buffers. */
+static void test_set_targets_rejects_a_payload_shorter_than_its_own_header(void)
+{
+    const uint8_t tiny[2] = {0x09, 0x00};
+    station_set_targets_t st;
+    TEST_ASSERT_FALSE(station_decode_set_targets(tiny, sizeof(tiny), &st));
+}
+
 /* ---- TIME_SYNC: cross-implementation vectors, station's own encode_time_sync -
  *
  *   PYTHONPATH=src python3 - <<'PY'
@@ -780,6 +862,10 @@ int main(void)
     RUN_TEST(test_arm_rejects_a_payload_that_is_not_exactly_four_bytes);
     RUN_TEST(test_disarm_accepts_the_stations_own_empty_payload);
     RUN_TEST(test_disarm_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_set_targets_decodes_a_real_single_part_list);
+    RUN_TEST(test_set_targets_decodes_a_deliberately_empty_list);
+    RUN_TEST(test_set_targets_rejects_a_length_that_does_not_match_the_declared_count);
+    RUN_TEST(test_set_targets_rejects_a_payload_shorter_than_its_own_header);
     RUN_TEST(test_time_sync_decodes_epoch_zero);
     RUN_TEST(test_time_sync_decodes_a_real_epoch_matching_the_stations_own_encoder);
     RUN_TEST(test_time_sync_rejects_a_payload_that_is_not_exactly_four_bytes);

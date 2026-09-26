@@ -35,9 +35,10 @@
 #define STATION_MSG_READS     0x06
 
 /* Downlink message types, messages.md "Downlink, station to node". */
-#define STATION_MSG_ARM       0x81
-#define STATION_MSG_DISARM    0x82
-#define STATION_MSG_TIME_SYNC 0x85
+#define STATION_MSG_ARM         0x81
+#define STATION_MSG_DISARM      0x82
+#define STATION_MSG_SET_TARGETS 0x83
+#define STATION_MSG_TIME_SYNC   0x85
 
 #define STATION_TAG_BYTES 7
 
@@ -103,6 +104,19 @@
  * silence, and feeder-field-station is out of scope for this firmware
  * change to improve further. */
 #define STATION_FAULT_ARM_REQUIRES_PRESENCE   5
+
+/* A seventh cause, added alongside components/target_list: a SET_TARGETS
+ * generation whose own seq_total declares more parts than this node's
+ * reassembly buffer can ever hold (TARGET_LIST_PART_TOO_LARGE,
+ * components/target_list/target_list.h). Named here rather than silently
+ * dropped for the same reason ARM_REQUIRES_PRESENCE exists: an operator's
+ * edit that the node refuses must say so, not sit "pending" on the
+ * station's page forever with nothing explaining why -- docs/pending.md's
+ * own worst failure shape. Also not in messages.md's own four-example list,
+ * for the same reason RELEASE_UNREACHABLE is not: appended after it so a
+ * future numbering that adopts messages.md's list unchanged only has to add
+ * a value, never renumber one already sent by a fielded node. */
+#define STATION_FAULT_TARGET_LIST_TOO_LARGE   6
 
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
@@ -260,6 +274,46 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out);
  * msg_type switch, so this length rule is host-tested like every other
  * payload rule in this file instead of living untested in apps/reader. */
 bool station_decode_disarm(const uint8_t *payload, size_t len);
+
+/* ---- Downlink: SET_TARGETS (0x83) -----------------------------------------
+ * Field order, messages.md: targets_version(2), seq(2), seq_total(2),
+ * count(1), then count x tag[7] -- 7-byte header, little endian throughout,
+ * matching the station's own encoder (feeder_station.domain.payloads::
+ * encode_set_targets). The reassembly this message exists for --
+ * accumulating parts across seq/seq_total, deciding when a generation is
+ * complete, holding the result across a reboot -- is NOT this file's job:
+ * that lives in components/target_list, host-tested on its own, the same
+ * split this file already draws for READS against components/reads_batch.
+ * This function only ever turns one part's wire bytes into a checked
+ * struct. */
+#define STATION_SET_TARGETS_HEADER_BYTES 7
+
+typedef struct {
+    uint16_t       targets_version;
+    uint16_t       seq;
+    uint16_t       seq_total;
+    uint8_t        count;
+    const uint8_t *tags; /* count * STATION_TAG_BYTES bytes, pointing directly
+                           * into payload -- not copied, the same zero-copy
+                           * convention station_encode_reads()'s own `reads`
+                           * parameter uses in the other direction. NULL when
+                           * count == 0 (a legitimate, deliberately empty
+                           * part -- see components/target_list's own header
+                           * comment on why count == 0 is a real instruction,
+                           * not an error). */
+} station_set_targets_t;
+
+/* Decodes one SET_TARGETS part. Returns false for anything shorter than
+ * STATION_SET_TARGETS_HEADER_BYTES, or whose length does not exactly match
+ * STATION_SET_TARGETS_HEADER_BYTES + count * STATION_TAG_BYTES for the
+ * count it declares -- the same "check the length before trusting a field"
+ * discipline station_decode_arm() already applies, which is also what keeps
+ * count bounded to what a single 200-byte frame can actually carry (27,
+ * messages.md's own arithmetic) without this function needing its own
+ * separate upper-bound check: a count high enough to need more bytes than
+ * link_frame's own payload_len <= 200 ceiling allows can never produce a
+ * length that matches. */
+bool station_decode_set_targets(const uint8_t *payload, size_t len, station_set_targets_t *out);
 
 /* ---- Downlink: TIME_SYNC (0x85) ------------------------------------------
  * Payload, messages.md: epoch(4), little endian -- byte-for-byte the same

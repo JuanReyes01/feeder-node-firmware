@@ -1,2 +1,7 @@
 .pio
 .atl/
+
+# Per-node Wi-Fi station-link credentials (SSID, password, station address).
+# Copy apps/reader/wifi_credentials.h.example to wifi_credentials.h and fill
+# in real values there -- never commit the real file.
+apps/reader/wifi_credentials.h

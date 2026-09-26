@@ -7,4 +7,5 @@ idf_component_register(SRCS "main.c"
                                      sdmmc fatfs esp_timer nvs_flash rfid_frame link_frame
                                      trigger_link cobs station_proto status_led button_debounce
                                      pending_capture peer_liveness trap_cycle pcf8523 sd_record
-                                     reads_batch target_list)
+                                     reads_batch target_list station_link_state
+                                     esp_wifi esp_netif esp_event lwip)

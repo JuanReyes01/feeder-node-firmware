@@ -105,6 +105,48 @@
 #include "trap_cycle.h"
 #include "trigger_link.h"
 
+/* The Wi-Fi station-link build. Everything below this guard is additive:
+ * the default build (no STATION_LINK_WIFI) keeps talking to the station
+ * over the USB-serial UART0 path exactly as before -- see this file's own
+ * header comment on why a bench link and a field link are both real
+ * requirements this firmware must serve, not a replacement of one by the
+ * other. */
+#ifdef STATION_LINK_WIFI
+#include <errno.h>
+
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "lwip/sockets.h"
+
+#include "station_link_state.h"
+
+/* Real credentials live outside version control -- see
+ * apps/reader/wifi_credentials.h.example's own header comment. __has_include
+ * rather than a hard #include: a fresh clone with no local file still
+ * builds, just with nothing to associate to, which fails loudly and
+ * honestly (Wi-Fi never associates, every HEARTBEAT keeps reporting no
+ * link) rather than needing every contributor to create the file just to
+ * compile. */
+#if __has_include("wifi_credentials.h")
+#include "wifi_credentials.h"
+#endif
+#ifndef STATION_WIFI_SSID
+#define STATION_WIFI_SSID ""
+#endif
+#ifndef STATION_WIFI_PASS
+#define STATION_WIFI_PASS ""
+#endif
+#ifndef STATION_HOST_IP
+#define STATION_HOST_IP "0.0.0.0"
+#endif
+#ifndef STATION_HOST_PORT
+#define STATION_HOST_PORT 5555
+#endif
+#endif /* STATION_LINK_WIFI */
+
 static const char *TAG = "reader";
 
 #define NODE_ID          1
@@ -260,6 +302,59 @@ static void persist_targets_after_set_targets(void)
 static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
+
+#ifdef STATION_LINK_WIFI
+/* Everything below is owned by exactly one of two contexts, never both:
+ * the loop in station_link_task() below, or apps/reader/main.c's own
+ * tag-reading loop. The two only ever talk through station_rx_queue and
+ * station_tx_queue, both non-blocking on the tag-reading loop's side --
+ * see send_station_frame()'s and service_station_link()'s own STATION_LINK_WIFI
+ * bodies. This is the same reason trigger_link.c queues received ESP-NOW
+ * frames rather than handling them in its radio callback: a shared struct
+ * touched from two FreeRTOS tasks without a queue between them is exactly
+ * the kind of race this project does not want to reason about per call
+ * site. */
+#define STATION_RX_ITEM_BYTES COBS_MAX_FRAME_BYTES
+typedef struct {
+    uint8_t buf[STATION_RX_ITEM_BYTES];
+    size_t  len;
+} station_rx_item_t;
+
+#define STATION_TX_ITEM_BYTES (COBS_MAX_ENCODED_BLOCK_BYTES + 1) /* + the wire delimiter */
+typedef struct {
+    uint8_t buf[STATION_TX_ITEM_BYTES];
+    size_t  len;
+} station_tx_item_t;
+
+/* Small: a HEARTBEAT every few seconds and the rare downlink is all this
+ * link ever carries (messages.md's own budget), and a queue this shallow
+ * still holds several seconds of outage without needing an unbounded
+ * buffer -- see send_station_frame()'s STATION_LINK_WIFI body for what
+ * happens once it is actually full (the oldest kind of "the station is
+ * down" this project already tolerates: the next HEARTBEAT or READS resend
+ * catches up, same as messages.md's own "state = fired current in every
+ * beat"). */
+#define STATION_QUEUE_DEPTH 8
+
+static QueueHandle_t station_rx_queue;
+static QueueHandle_t station_tx_queue;
+static station_link_state_t station_link;
+static int station_socket_fd = -1;
+
+static EventGroupHandle_t station_wifi_events;
+#define STATION_WIFI_GOT_IP_BIT (1 << 0)
+
+/* Set only from station_wifi_event_handler() (a different FreeRTOS task's
+ * context, the system event task), read only from check_trigger_link_channel()
+ * in the tag-reading loop -- volatile, not a queue, because it is a single
+ * byte the reader only ever needs the latest value of, the same shape
+ * led_edges below already uses for the same reason. 0 means "no
+ * WIFI_EVENT_HOME_CHANNEL_CHANGE observed yet this boot", which
+ * check_trigger_link_channel() must not mistake for channel 0 (channel
+ * numbering starts at 1). */
+static volatile uint8_t station_wifi_home_channel = 0;
+#endif /* STATION_LINK_WIFI */
+
 static uint16_t reads_today = 0;
 static int64_t last_heartbeat_us = 0;
 
@@ -369,6 +464,7 @@ static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
 #define STATION_BAUD       115200
 #define STATION_RX_CHUNK   64
 
+#ifndef STATION_LINK_WIFI
 static void station_uart_init(void)
 {
     const uart_config_t config = {
@@ -391,13 +487,18 @@ static void station_uart_init(void)
 
 /* Installed via esp_log_set_vprintf() so every ESP_LOGx call in this build
  * becomes a no-op instead of a write to UART0. See station_uart_init()'s
- * comment for why the two cannot share the wire. */
+ * comment for why the two cannot share the wire. Neither this function nor
+ * station_uart_init() above has a caller in a STATION_LINK_WIFI build --
+ * UART0 stays the console the whole time -- so both are compiled out
+ * entirely rather than left as dead code a stray build flag might still
+ * warn about. */
 static int silence_console_logging(const char *fmt, va_list args)
 {
     (void)fmt;
     (void)args;
     return 0;
 }
+#endif /* STATION_LINK_WIFI */
 
 static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t payload_len)
 {
@@ -426,10 +527,218 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
         return;
     }
 
+#ifdef STATION_LINK_WIFI
+    /* Non-blocking, and silently dropped if the queue is already full: this
+     * function is called from the tag-reading loop (maybe_send_heartbeat(),
+     * send_captured(), send_fault(), send_reads()), which must never wait on
+     * a socket the station link's own background task owns -- see this
+     * file's own header comment on why nothing about a network may block a
+     * fire, an SD write or the arm button. A dropped HEARTBEAT or READS
+     * batch during an outage is recovered by the next one; a dropped
+     * CAPTURED still lives in node_state as state = fired and is repeated in
+     * every HEARTBEAT after it, exactly as messages.md's own reliability
+     * section describes. */
+    station_tx_item_t item;
+    memcpy(item.buf, encoded, encoded_len);
+    item.buf[encoded_len] = COBS_DELIMITER;
+    item.len = encoded_len + 1;
+    xQueueSend(station_tx_queue, &item, 0);
+#else
     uart_write_bytes(STATION_UART, (const char *)encoded, encoded_len);
     const uint8_t delimiter = COBS_DELIMITER;
     uart_write_bytes(STATION_UART, (const char *)&delimiter, 1);
+#endif
 }
+
+#ifdef STATION_LINK_WIFI
+
+/* WIFI_EVENT/IP_EVENT are delivered on the system event task, a different
+ * FreeRTOS task from both the tag-reading loop and station_link_task()
+ * below -- this handler only ever sets bits/flags for one of the other two
+ * to notice on their own next pass, never touches a socket, a queue send
+ * target, or node_state directly. See station_wifi_home_channel's own
+ * comment for why a plain volatile is enough for that one field. */
+static void station_wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupClearBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        xEventGroupSetBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_HOME_CHANNEL_CHANGE) {
+        /* "doesn't occur when scanning" (the event's own Espressif doc
+         * comment): every report here is a real, settled home channel --
+         * the one this radio's ESP-NOW peers (channel 0, "use the current
+         * channel") are actually riding, per esp_now.h. */
+        const wifi_event_home_channel_change_t *ev = (const wifi_event_home_channel_change_t *)data;
+        station_wifi_home_channel = ev->new_chan;
+    }
+}
+
+/* check_trigger_link_channel() (below, called once per loop pass) is the
+ * function that actually reports this -- moved next to
+ * check_release_liveness() since it needs send_fault(), defined later in
+ * this file. */
+
+/* Owns the one TCP socket this build ever opens: connects, reconnects on
+ * backoff (station_link_state_t), drains station_tx_queue into the socket,
+ * and feeds every received byte through station_rx_stream, pushing whole
+ * decoded frames onto station_rx_queue for the tag-reading loop to dispatch.
+ *
+ * Runs as its own FreeRTOS task specifically so its own blocking calls --
+ * connect() foremost, which can take real seconds -- never touch the task
+ * that reads tags, decides to fire, and services the arm button. Contrast
+ * with esp_now_send() (trigger_link_send(), used by ask_the_release_to_fire()):
+ * that call returns immediately and only ever contends for actual radio
+ * airtime with this task's own Wi-Fi traffic, arbitrated by the Wi-Fi
+ * driver's own MAC layer below anything this firmware's application code
+ * controls -- not something this task, or any FreeRTOS priority set here,
+ * can add a queue delay to. That airtime-sharing cost is real and, as of
+ * this change, unmeasured on real hardware (design.md's own 6.3/6.9 ms
+ * trigger-latency numbers were taken without a Wi-Fi station association
+ * contending for the radio) -- flagged here rather than asserting a number
+ * this session has no bench to produce. */
+static void station_link_task(void *arg)
+{
+    (void)arg;
+
+    for (;;) {
+        int64_t now = esp_timer_get_time();
+
+        if (station_link_state_is_connected(&station_link)) {
+            station_tx_item_t tx;
+            bool broke = false;
+            while (xQueueReceive(station_tx_queue, &tx, 0) == pdTRUE) {
+                int sent = send(station_socket_fd, tx.buf, tx.len, 0);
+                if (sent < 0) {
+                    broke = true;
+                    break;
+                }
+            }
+
+            if (!broke) {
+                uint8_t chunk[64];
+                int n = recv(station_socket_fd, chunk, sizeof(chunk), 0); /* bounded by SO_RCVTIMEO below */
+                if (n > 0) {
+                    for (int i = 0; i < n; i++) {
+                        station_rx_item_t item;
+                        if (cobs_stream_feed(&station_rx_stream, chunk[i], item.buf, sizeof(item.buf), &item.len)) {
+                            xQueueSend(station_rx_queue, &item, pdMS_TO_TICKS(50));
+                        }
+                    }
+                } else if (n == 0) {
+                    broke = true; /* orderly close from the station's end */
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT) {
+                    broke = true; /* a real socket error, not just the recv() timeout */
+                }
+            }
+
+            if (broke) {
+                close(station_socket_fd);
+                station_socket_fd = -1;
+                station_link_state_note_disconnected(&station_link, esp_timer_get_time());
+                ESP_LOGW(TAG, "station link: connection lost, backing off");
+            }
+            continue; /* recv()'s own SO_RCVTIMEO paces this loop; no extra delay needed */
+        }
+
+        if (!station_link_state_should_attempt_connect(&station_link, now)) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        station_link_state_note_connecting(&station_link);
+
+        EventBits_t bits = xEventGroupGetBits(station_wifi_events);
+        if (!(bits & STATION_WIFI_GOT_IP_BIT)) {
+            esp_wifi_connect(); /* ESP_ERR_WIFI_CONN if one is already in flight -- harmless, ignored */
+            bits = xEventGroupWaitBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT, pdFALSE, pdTRUE,
+                                        pdMS_TO_TICKS(15000));
+        }
+        if (!(bits & STATION_WIFI_GOT_IP_BIT)) {
+            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
+            continue;
+        }
+
+        int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fd < 0) {
+            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
+            continue;
+        }
+
+        struct sockaddr_in addr = { 0 };
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)STATION_HOST_PORT);
+        inet_pton(AF_INET, STATION_HOST_IP, &addr.sin_addr);
+
+        struct timeval rcv_timeout = { .tv_sec = 0, .tv_usec = 200000 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
+
+        /* Half-open detection: without this, a station process that
+         * vanishes without sending a FIN or RST (a crash, a network
+         * partition) leaves this socket looking perfectly healthy -- a
+         * write() buffers locally and "succeeds", and lwIP's own unacked-
+         * segment retransmission timeout is minutes, not seconds. TCP
+         * keepalive makes the OS itself notice within tens of seconds
+         * instead, and surfaces it to this loop as a recv()/send() error,
+         * exactly like any other broken connection. */
+        int keepalive = 1;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        int keepidle = 10, keepintvl = 5, keepcnt = 3;
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
+            continue;
+        }
+
+        station_socket_fd = fd;
+        cobs_stream_init(&station_rx_stream);
+        station_link_state_note_connected(&station_link);
+        ESP_LOGI(TAG, "station link: TCP connected to %s:%d", STATION_HOST_IP, (int)STATION_HOST_PORT);
+    }
+}
+
+/* Wi-Fi STA association config and the station link's background task.
+ * Called after trigger_link_init() -- see this file's own reader_main() for
+ * why: trigger_link_init() is what already brought up esp_wifi/esp_netif/
+ * esp_event and put the radio in STA mode; this only adds this node's own
+ * AP credentials and a second consumer (this station link) of the same
+ * Wi-Fi driver instance ESP-NOW already shares. */
+static void station_wifi_init(void)
+{
+    station_link_state_init(&station_link);
+    station_rx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_rx_item_t));
+    station_tx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_tx_item_t));
+    station_wifi_events = xEventGroupCreate();
+
+    /* Returns the created netif itself, not an esp_err_t -- NULL only on an
+     * already-created default STA netif or allocation failure, neither of
+     * which should ever happen at this one call site. */
+    if (esp_netif_create_default_wifi_sta() == NULL) {
+        ESP_ERROR_CHECK(ESP_FAIL);
+    }
+
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                         &station_wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                         &station_wifi_event_handler, NULL, NULL));
+
+    wifi_config_t wifi_config = { 0 };
+    strncpy((char *)wifi_config.sta.ssid, STATION_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, STATION_WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+
+    xTaskCreate(station_link_task, "station_link", 4096, NULL, 3, NULL);
+
+    ESP_LOGI(TAG, "station link: Wi-Fi configured for SSID '%s', dialing %s:%d",
+             STATION_WIFI_SSID, STATION_HOST_IP, (int)STATION_HOST_PORT);
+}
+
+#endif /* STATION_LINK_WIFI */
 
 /* PCF8523 real-time clock (Adalogger FeatherWing), on I2C. SDA/SCL are the
  * FeatherWing's own pins, wired to the reader's default I2C pair -- this
@@ -1138,6 +1447,42 @@ static void check_pending_capture_timeout(void)
     ESP_LOGW(TAG, "FIRE sent but never confirmed: reporting FAULT");
 }
 
+#ifdef STATION_LINK_WIFI
+/* Checked once per loop pass, same "ask on every pass, act on true" shape as
+ * check_release_liveness() below -- but faster and more specific: a channel
+ * mismatch is detected the instant the radio settles on the wrong one,
+ * rather than waiting for peer_liveness's own silence-based timeout to
+ * notice the same underlying fault by a slower, less diagnostic route (see
+ * STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH's own comment). Edge-
+ * triggered, the same way check_release_liveness() only reports once per
+ * drop: a channel that is wrong for an hour must not spam a FAULT every
+ * loop pass, and a channel that comes back must not need another wrong
+ * report to notice it recovered. */
+static bool trigger_link_channel_fault_reported = false;
+
+static void check_trigger_link_channel(void)
+{
+    uint8_t chan = station_wifi_home_channel;
+    if (chan == 0) {
+        return; /* no WIFI_EVENT_HOME_CHANNEL_CHANGE observed yet this boot */
+    }
+
+    if (chan != TRIGGER_LINK_CHANNEL) {
+        if (!trigger_link_channel_fault_reported) {
+            trigger_link_channel_fault_reported = true;
+            station_node_state_mark_fault(&node_state);
+            uint8_t detail[1] = { chan };
+            send_fault(STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH, detail, 1);
+            ESP_LOGE(TAG, "home channel is %u, trigger link needs %u (TRIGGER_LINK_CHANNEL): "
+                          "reporting FAULT -- fix the access point's channel",
+                     (unsigned)chan, (unsigned)TRIGGER_LINK_CHANNEL);
+        }
+    } else {
+        trigger_link_channel_fault_reported = false; /* allow a future mismatch to fault again */
+    }
+}
+#endif /* STATION_LINK_WIFI */
+
 /* Polled once per loop pass. A release that has stopped answering must not
  * keep receiving fires into the void, and must not keep being shown as
  * armed -- docs/design.md 3.6: "a silent release makes the trap report
@@ -1218,10 +1563,125 @@ static void forward_disarm_to_release(void)
     trigger_link_send(release_mac, LINK_MSG_DISARM, NULL, 0);
 }
 
+/* ARM/DISARM/SET_TARGETS/TIME_SYNC are the downlink types this slice
+ * understands; everything else (ACK included) is dropped silently, as
+ * scoped. Split out of service_station_link() so both transports -- UART0's
+ * own byte-at-a-time decode loop below, and STATION_LINK_WIFI's
+ * queue-of-already-decoded-frames loop -- run the exact same dispatch:
+ * "the same frames, the same COBS ... nothing above it changes" applies to
+ * this switch too, not only to the wire codec. */
+static void dispatch_station_frame(const link_frame_t *frame)
+{
+    if (frame->node_id != NODE_ID && frame->node_id != LINK_BROADCAST_NODE_ID) {
+        return; /* addressed to a different node */
+    }
+
+    if (frame->msg_type == STATION_MSG_ARM) {
+        station_arm_t arm;
+        if (station_decode_arm(frame->payload, frame->payload_len, &arm)) {
+            /* expires_epoch is ignored: moot, since ARM no longer arms
+             * anything remotely (see below) regardless of whether this
+             * node's clock is trustworthy enough to expire it against. */
+            (void)arm;
+            /* ARM can no longer arm anything: see this file's own
+             * header comment -- the servo only winds because a person
+             * places the cord and presses the button on device 2, and
+             * no downlink can stand in for that. Silently dropping the
+             * command was rejected: the operator's ARM would then sit
+             * "pending" on the station's page forever, with nothing
+             * ever explaining why -- the same stale, unexplained state
+             * docs/pending.md already names as this project's worst
+             * failure shape. FAULT is the only uplink this slice
+             * implements that reaches the operator at all, so it is
+             * reused here -- not because a device is broken, but
+             * because it is the one channel honest enough to say "this
+             * did not happen, and here is why" instead of leaving the
+             * page silent. See STATION_FAULT_ARM_REQUIRES_PRESENCE's
+             * own comment for the tradeoff this makes. */
+            send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, NULL, 0);
+            ESP_LOGW(TAG, "ARM downlink rejected: arming needs a person at the trap");
+        }
+    } else if (frame->msg_type == STATION_MSG_DISARM) {
+        if (station_decode_disarm(frame->payload, frame->payload_len)) {
+            /* DISARM forwards to the release: only it can command the
+             * servo, and this node no longer keeps an armed bit of its
+             * own to fake standing down with -- see this file's own
+             * header comment. */
+            forward_disarm_to_release();
+        }
+    } else if (frame->msg_type == STATION_MSG_SET_TARGETS) {
+        station_set_targets_t part;
+        if (station_decode_set_targets(frame->payload, frame->payload_len, &part)) {
+            /* messages.md's open question 2, answered 2026-09-26: the
+             * target list is shared by the whole network, so this frame
+             * may arrive addressed to LINK_BROADCAST_NODE_ID -- already
+             * let through by this function's own node_id check above,
+             * the same as every other downlink type here. Versioning
+             * stays per trap regardless (messages.md: "the list is one,
+             * the confirmation stays per trap"), which is exactly what
+             * target_list_apply_part()'s own per-node state already is. */
+            target_list_part_result_t r = target_list_apply_part(
+                &targets, part.targets_version, part.seq, part.seq_total, part.count, part.tags);
+            if (r == TARGET_LIST_PART_COMPLETED) {
+                /* Persist BEFORE anything else touches targets: an
+                 * applied-but-unsaved list is exactly the "state that
+                 * was true once, presented as true now" defect
+                 * docs/pending.md names, the instant power is cut
+                 * before the next line runs. */
+                persist_targets_after_set_targets();
+            } else if (r == TARGET_LIST_PART_TOO_LARGE) {
+                /* Fail loudly, per target_list.h's own contract: the
+                 * previously committed list is untouched, and the
+                 * operator must be told this edit did not fit rather
+                 * than see it silently truncated or simply never
+                 * confirmed. */
+                send_fault(STATION_FAULT_TARGET_LIST_TOO_LARGE, NULL, 0);
+                ESP_LOGW(TAG, "SET_TARGETS downlink rejected: seq_total %u exceeds this node's own capacity",
+                         (unsigned)part.seq_total);
+            } else if (r == TARGET_LIST_PART_MALFORMED) {
+                ESP_LOGW(TAG, "SET_TARGETS downlink part refused: seq %u/%u does not fit this generation",
+                         (unsigned)part.seq, (unsigned)part.seq_total);
+            }
+            /* ACCEPTED and DUPLICATE need no action here: the first is
+             * still waiting on more parts, and the second changed
+             * nothing -- see target_list_part_result_t's own doc
+             * comment. */
+        }
+    } else if (frame->msg_type == STATION_MSG_TIME_SYNC) {
+        station_time_sync_t sync;
+        if (station_decode_time_sync(frame->payload, frame->payload_len, &sync)) {
+            /* The station only ever sends this while its own clock is
+             * trustworthy (clock_trust.py's may_distribute_time() gate,
+             * checked at the moment of sending -- design.md section 5).
+             * set_rtc() still runs pcf8523_epoch_to_regs()'s own range
+             * check, so a malformed or out-of-range epoch is refused
+             * rather than partially written. */
+            (void)set_rtc(sync.epoch);
+        }
+    }
+}
+
+#ifdef STATION_LINK_WIFI
 /* Drains whatever the station has sent, with no wait, from the loop -- same
- * shape as service_the_link() above. ARM/DISARM/SET_TARGETS/TIME_SYNC are
- * the downlink types this slice understands; everything else (ACK included)
- * is dropped silently, as scoped. */
+ * shape as service_the_link() above. station_link_task() below already did
+ * the COBS decode (it owns the socket and the byte stream); this only ever
+ * pulls already-framed bytes off station_rx_queue and hands each to
+ * link_frame_decode() + dispatch_station_frame(), never touching the
+ * socket itself. */
+static void service_station_link(void)
+{
+    station_rx_item_t item;
+    while (xQueueReceive(station_rx_queue, &item, 0) == pdTRUE) {
+        link_frame_t frame;
+        if (!link_frame_decode(item.buf, item.len, &frame)) {
+            continue;
+        }
+        dispatch_station_frame(&frame);
+    }
+}
+#else
+/* Drains whatever the station has sent, with no wait, from the loop -- same
+ * shape as service_the_link() above. */
 static void service_station_link(void)
 {
     uint8_t chunk[STATION_RX_CHUNK];
@@ -1241,95 +1701,10 @@ static void service_station_link(void)
         if (!link_frame_decode(frame_buf, frame_len, &frame)) {
             continue;
         }
-        if (frame.node_id != NODE_ID && frame.node_id != LINK_BROADCAST_NODE_ID) {
-            continue; /* addressed to a different node */
-        }
-
-        if (frame.msg_type == STATION_MSG_ARM) {
-            station_arm_t arm;
-            if (station_decode_arm(frame.payload, frame.payload_len, &arm)) {
-                /* expires_epoch is ignored: moot, since ARM no longer arms
-                 * anything remotely (see below) regardless of whether this
-                 * node's clock is trustworthy enough to expire it against. */
-                (void)arm;
-                /* ARM can no longer arm anything: see this file's own
-                 * header comment -- the servo only winds because a person
-                 * places the cord and presses the button on device 2, and
-                 * no downlink can stand in for that. Silently dropping the
-                 * command was rejected: the operator's ARM would then sit
-                 * "pending" on the station's page forever, with nothing
-                 * ever explaining why -- the same stale, unexplained state
-                 * docs/pending.md already names as this project's worst
-                 * failure shape. FAULT is the only uplink this slice
-                 * implements that reaches the operator at all, so it is
-                 * reused here -- not because a device is broken, but
-                 * because it is the one channel honest enough to say "this
-                 * did not happen, and here is why" instead of leaving the
-                 * page silent. See STATION_FAULT_ARM_REQUIRES_PRESENCE's
-                 * own comment for the tradeoff this makes. */
-                send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, NULL, 0);
-                ESP_LOGW(TAG, "ARM downlink rejected: arming needs a person at the trap");
-            }
-        } else if (frame.msg_type == STATION_MSG_DISARM) {
-            if (station_decode_disarm(frame.payload, frame.payload_len)) {
-                /* DISARM forwards to the release: only it can command the
-                 * servo, and this node no longer keeps an armed bit of its
-                 * own to fake standing down with -- see this file's own
-                 * header comment. */
-                forward_disarm_to_release();
-            }
-        } else if (frame.msg_type == STATION_MSG_SET_TARGETS) {
-            station_set_targets_t part;
-            if (station_decode_set_targets(frame.payload, frame.payload_len, &part)) {
-                /* messages.md's open question 2, answered 2026-09-26: the
-                 * target list is shared by the whole network, so this frame
-                 * may arrive addressed to LINK_BROADCAST_NODE_ID -- already
-                 * let through by this function's own node_id check above,
-                 * the same as every other downlink type here. Versioning
-                 * stays per trap regardless (messages.md: "the list is one,
-                 * the confirmation stays per trap"), which is exactly what
-                 * target_list_apply_part()'s own per-node state already is. */
-                target_list_part_result_t r = target_list_apply_part(
-                    &targets, part.targets_version, part.seq, part.seq_total, part.count, part.tags);
-                if (r == TARGET_LIST_PART_COMPLETED) {
-                    /* Persist BEFORE anything else touches targets: an
-                     * applied-but-unsaved list is exactly the "state that
-                     * was true once, presented as true now" defect
-                     * docs/pending.md names, the instant power is cut
-                     * before the next line runs. */
-                    persist_targets_after_set_targets();
-                } else if (r == TARGET_LIST_PART_TOO_LARGE) {
-                    /* Fail loudly, per target_list.h's own contract: the
-                     * previously committed list is untouched, and the
-                     * operator must be told this edit did not fit rather
-                     * than see it silently truncated or simply never
-                     * confirmed. */
-                    send_fault(STATION_FAULT_TARGET_LIST_TOO_LARGE, NULL, 0);
-                    ESP_LOGW(TAG, "SET_TARGETS downlink rejected: seq_total %u exceeds this node's own capacity",
-                             (unsigned)part.seq_total);
-                } else if (r == TARGET_LIST_PART_MALFORMED) {
-                    ESP_LOGW(TAG, "SET_TARGETS downlink part refused: seq %u/%u does not fit this generation",
-                             (unsigned)part.seq, (unsigned)part.seq_total);
-                }
-                /* ACCEPTED and DUPLICATE need no action here: the first is
-                 * still waiting on more parts, and the second changed
-                 * nothing -- see target_list_part_result_t's own doc
-                 * comment. */
-            }
-        } else if (frame.msg_type == STATION_MSG_TIME_SYNC) {
-            station_time_sync_t sync;
-            if (station_decode_time_sync(frame.payload, frame.payload_len, &sync)) {
-                /* The station only ever sends this while its own clock is
-                 * trustworthy (clock_trust.py's may_distribute_time() gate,
-                 * checked at the moment of sending -- design.md section 5).
-                 * set_rtc() still runs pcf8523_epoch_to_regs()'s own range
-                 * check, so a malformed or out-of-range epoch is refused
-                 * rather than partially written. */
-                (void)set_rtc(sync.epoch);
-            }
-        }
+        dispatch_station_frame(&frame);
     }
 }
+#endif /* STATION_LINK_WIFI */
 
 /* Reader TXD into UART2 RX. Nothing is wired to the module's RXD: see the
  * wiring document. */
@@ -1691,11 +2066,14 @@ void reader_main(void)
      * for a while when this condition was split off from READER_DIAG to make
      * READER_KEEP_LOGS possible. Only a build that has neither -- the real
      * one, where UART0 carries the framed station link and nothing else --
-     * gets silenced. */
-#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG)
+     * gets silenced. STATION_LINK_WIFI never puts the framed protocol on
+     * UART0 at all -- the console is free for the whole life of that build,
+     * bring-up diagnostics included, so it is exempted from the silence
+     * below the same way READER_KEEP_LOGS and READER_DIAG already are. */
+#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG) && !defined(STATION_LINK_WIFI)
     esp_log_set_vprintf(silence_console_logging);
 #endif
-#ifndef READER_DIAG
+#if !defined(READER_DIAG) && !defined(STATION_LINK_WIFI)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
@@ -1743,6 +2121,13 @@ void reader_main(void)
     restore_targets_from_nvs();
     discover_release();
 
+#if defined(STATION_LINK_WIFI) && !defined(READER_DIAG)
+    /* After trigger_link_init(), never before: that call is what already
+     * brought up esp_wifi/esp_netif/esp_event and set WIFI_MODE_STA -- see
+     * this function's own header comment on station_wifi_init(). */
+    station_wifi_init();
+#endif
+
     rfid_frame_parser_t parser;
     rfid_frame_init(&parser, RFID_DEFAULT_DEVICE_ID);
 
@@ -1769,6 +2154,9 @@ void reader_main(void)
 #ifndef READER_DIAG
         service_station_link();
         maybe_send_heartbeat();
+#endif
+#ifdef STATION_LINK_WIFI
+        check_trigger_link_channel();
 #endif
 
         int len = uart_read_bytes(READER_UART, chunk, sizeof(chunk),
@@ -1829,15 +2217,15 @@ void reader_main(void)
                 }
 
                 /* The gate this whole protocol slice exists for: a disarmed
-                 * trap that reads a target tag does not fire. Matching the
-                 * target list first would fire on an unarmed trap; checking
-                 * armed first is what makes a DISARM'd node inert against
-                 * every tag, target or not. target_list_contains() reads
-                 * only the COMMITTED list -- never a list still being
-                 * reassembled, and never the compiled-in TARGET_TAG this
-                 * used to be. */
-                if (station_node_state_is_armed(&node_state) &&
-                    target_list_contains(&targets, tag)) {
+                 * trap that reads a target tag does not fire.
+                 * target_list_contains() reads only the COMMITTED list --
+                 * never a list still being reassembled, and never the
+                 * compiled-in TARGET_TAG this used to be. Pulled into
+                 * station_should_attempt_fire() (components/station_proto)
+                 * so this exact decision is host-tested, including against
+                 * the station link this file now also carries -- see that
+                 * function's own header comment. */
+                if (station_should_attempt_fire(&node_state, target_list_contains(&targets, tag))) {
                     /* FIRE is sent here, at most -- never a CAPTURED. Whether
                      * this genuinely becomes a capture, a FAULT, or nothing
                      * (unpaired, still in cooldown, or a fire already

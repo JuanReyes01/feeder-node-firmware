@@ -142,8 +142,11 @@
 #ifndef STATION_HOST_IP
 #define STATION_HOST_IP "0.0.0.0"
 #endif
+/* 8765 is pinned by docs/protocol/messages.md, not chosen here -- see
+ * wifi_credentials.h.example for why that had to be settled in the protocol
+ * rather than independently on each side of the link. */
 #ifndef STATION_HOST_PORT
-#define STATION_HOST_PORT 5555
+#define STATION_HOST_PORT 8765
 #endif
 #endif /* STATION_LINK_WIFI */
 

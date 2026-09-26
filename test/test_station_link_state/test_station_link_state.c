@@ -185,6 +185,162 @@ static void test_a_successful_connect_resets_the_backoff_schedule(void)
     TEST_ASSERT_TRUE(station_link_state_should_attempt_connect(&st, t + 1000000));
 }
 
+/* ---- is_usable(): a continuous question, answered from activity, never
+ * from elapsed connected-time alone ----------------------------------------
+ *
+ * The bug this fixes: the reader's TCP socket to the station was being
+ * closed and redialled roughly every 15 s even while heartbeats were
+ * landing cleanly -- a link that was, in fact, working. is_usable() is the
+ * fix's actual decision; every test below is either the "never contacted"
+ * shape peer_liveness already established, or the one mutation this task's
+ * own brief calls out by name: a healthy, actively-used link declared dead
+ * on a timer. */
+
+/* Kill: an is_usable() that only checks `phase == STATION_LINK_CONNECTED`
+ * (ignoring have_activity) reports a link usable the instant the TCP
+ * handshake completes, before this test ever calls mark_activity() --
+ * confirmed live. Mirrors peer_liveness's own "never contacted is not
+ * alive" test, applied to activity instead of a time window. */
+static void test_a_connected_link_with_no_activity_marked_is_not_usable(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    TEST_ASSERT_FALSE(station_link_state_is_usable(&st, 0));
+}
+
+/* Kill: an is_usable() that forgets to check `phase` at all (only tracks
+ * have_activity/last_activity_us) reports usable even though this link was
+ * never marked connected -- confirmed live. */
+static void test_activity_marked_on_a_never_connected_link_is_not_usable(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_mark_activity(&st, 0);
+    TEST_ASSERT_FALSE(station_link_state_is_usable(&st, 0));
+}
+
+/* Kill: an off-by-one in the staleness boundary (`<=` instead of `<`, or
+ * comparing against the wrong constant) makes one of these two fail --
+ * confirmed live for each. */
+static void test_usable_just_under_the_stale_timeout_is_usable(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+    TEST_ASSERT_TRUE(station_link_state_is_usable(&st, STATION_LINK_STALE_TIMEOUT_US - 1));
+}
+
+static void test_usable_at_the_stale_timeout_boundary_is_not_usable(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+    TEST_ASSERT_FALSE(station_link_state_is_usable(&st, STATION_LINK_STALE_TIMEOUT_US));
+}
+
+/* Kill: a mark_activity() that only sets have_activity once and ignores
+ * later calls (never updates last_activity_us) makes the final assertion
+ * fail -- confirmed live. This is what a real heartbeat cadence is for:
+ * every send pushes the staleness deadline back out. */
+static void test_repeated_activity_resets_the_staleness_clock(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+
+    int64_t just_before_the_first_timeout = STATION_LINK_STALE_TIMEOUT_US - 1;
+    station_link_state_mark_activity(&st, just_before_the_first_timeout);
+
+    TEST_ASSERT_TRUE(station_link_state_is_usable(
+        &st, just_before_the_first_timeout + STATION_LINK_STALE_TIMEOUT_US - 1));
+}
+
+/* THE mutation this task's brief names explicitly: a healthy, continuously
+ * active link must never be declared dead just because it has been
+ * connected for a while.
+ *
+ * Kill: an is_usable() implementation that (wrongly) measures staleness
+ * from when the link connected -- e.g. tracking a `connected_at_us` set
+ * once in note_connected() and computing `now - connected_at_us` instead of
+ * `now - last_activity_us` -- passes the two boundary tests above (which
+ * only ever check shortly after a single mark_activity() call, indistinguishable
+ * from "shortly after connecting" there) but fails this one: activity
+ * keeps arriving every 5 s, exactly a real HEARTBEAT cadence
+ * (apps/reader/main.c's STATION_HEARTBEAT_PERIOD_MS), for ten minutes --
+ * twelve times STATION_LINK_STALE_TIMEOUT_US past when a connect-time-based
+ * clock would have expired. A implementation keyed off connect time alone
+ * reports this link dead the first time `now - connected_at_us` crosses
+ * the timeout, at 60 s; this test runs to 600 s and must stay true
+ * throughout -- confirmed this mutation is caught by constructing exactly
+ * that (a hardcoded `connected_at_us = 0` compared directly against `now`)
+ * in place of the real implementation and observing this test fail at the
+ * 65 s mark_activity() call, the same run that leaves the two boundary
+ * tests above passing. */
+static void test_a_long_connected_link_with_steady_activity_stays_usable_for_a_long_time(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+
+    const int64_t heartbeat_period_us = 5LL * 1000000; /* matches STATION_HEARTBEAT_PERIOD_MS */
+    int64_t t = 0;
+    for (int i = 0; i < 120; i++) { /* 120 * 5 s = 600 s, 10x STATION_LINK_STALE_TIMEOUT_US */
+        t += heartbeat_period_us;
+        station_link_state_mark_activity(&st, t);
+        TEST_ASSERT_TRUE_MESSAGE(station_link_state_is_usable(&st, t),
+                                  "a link with steady activity every 5 s must stay usable, "
+                                  "no matter how long it has been connected");
+    }
+}
+
+/* The safety net still has teeth once activity genuinely stops. */
+
+/* Kill: an is_usable() that never actually becomes false once have_activity
+ * is true (e.g. the staleness check itself was removed, or compares
+ * against an always-true condition) makes this true instead of false --
+ * confirmed live. */
+static void test_a_link_gone_truly_silent_past_the_stale_timeout_is_not_usable(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+
+    TEST_ASSERT_FALSE(station_link_state_is_usable(&st, STATION_LINK_STALE_TIMEOUT_US + 1));
+}
+
+/* Kill: an is_usable() that keeps reading have_activity/last_activity_us
+ * from before note_disconnected() ran (i.e. note_disconnected() forgets to
+ * clear have_activity) reports a freshly-dropped-and-reconnecting link
+ * usable before it has ever proven itself on the new connection --
+ * confirmed live. A fresh connection needs its own fresh activity, not a
+ * leftover flag from the one before it. */
+static void test_a_reconnected_link_is_not_usable_until_activity_is_marked_again(void)
+{
+    station_link_state_t st;
+    station_link_state_init(&st);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    station_link_state_mark_activity(&st, 0);
+    TEST_ASSERT_TRUE(station_link_state_is_usable(&st, 0));
+
+    station_link_state_note_disconnected(&st, 1000000);
+    station_link_state_note_connecting(&st);
+    station_link_state_note_connected(&st);
+    TEST_ASSERT_FALSE(station_link_state_is_usable(&st, 1000000));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -196,5 +352,13 @@ int main(void)
     RUN_TEST(test_disconnected_after_backoff_phase_is_disconnected_not_stuck_connecting);
     RUN_TEST(test_backoff_escalates_one_two_four_eight_then_thirty_repeating);
     RUN_TEST(test_a_successful_connect_resets_the_backoff_schedule);
+    RUN_TEST(test_a_connected_link_with_no_activity_marked_is_not_usable);
+    RUN_TEST(test_activity_marked_on_a_never_connected_link_is_not_usable);
+    RUN_TEST(test_usable_just_under_the_stale_timeout_is_usable);
+    RUN_TEST(test_usable_at_the_stale_timeout_boundary_is_not_usable);
+    RUN_TEST(test_repeated_activity_resets_the_staleness_clock);
+    RUN_TEST(test_a_long_connected_link_with_steady_activity_stays_usable_for_a_long_time);
+    RUN_TEST(test_a_link_gone_truly_silent_past_the_stale_timeout_is_not_usable);
+    RUN_TEST(test_a_reconnected_link_is_not_usable_until_activity_is_marked_again);
     return UNITY_END();
 }

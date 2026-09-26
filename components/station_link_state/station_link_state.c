@@ -20,6 +20,8 @@ void station_link_state_init(station_link_state_t *st)
     st->next_attempt_us = 0; /* try immediately -- a node that has never
                               * dialed out has not earned a backoff wait */
     st->backoff_step = 0;
+    st->have_activity = false;
+    st->last_activity_us = 0;
 }
 
 bool station_link_state_should_attempt_connect(const station_link_state_t *st, int64_t now_us)
@@ -50,9 +52,27 @@ void station_link_state_note_disconnected(station_link_state_t *st, int64_t now_
     if (st->backoff_step < BACKOFF_LAST_STEP) {
         st->backoff_step++;
     }
+    /* A reconnect is not a continuation: the next connection has to prove
+     * itself with its own activity, never inherit a flag left over from
+     * the one that just ended. */
+    st->have_activity = false;
 }
 
 bool station_link_state_is_connected(const station_link_state_t *st)
 {
     return st->phase == STATION_LINK_CONNECTED;
+}
+
+void station_link_state_mark_activity(station_link_state_t *st, int64_t now_us)
+{
+    st->have_activity = true;
+    st->last_activity_us = now_us;
+}
+
+bool station_link_state_is_usable(const station_link_state_t *st, int64_t now_us)
+{
+    if (st->phase != STATION_LINK_CONNECTED || !st->have_activity) {
+        return false;
+    }
+    return (now_us - st->last_activity_us) < STATION_LINK_STALE_TIMEOUT_US;
 }

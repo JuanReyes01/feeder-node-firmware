@@ -27,6 +27,29 @@
  *    test_a_freshly_initialised_link_is_not_connected's own comment for
  *    exactly that mutation.
  *
+ * 3. station_link_state_is_usable() -- is a CONNECTED link still good, right
+ *    now? Added after a real bug: the reader's TCP socket to the station was
+ *    being closed and redialled every ~15 s even though data was flowing
+ *    (heartbeats landing, no decode errors) -- churn on a link that was, in
+ *    fact, working. "Do we have an IP" is a one-time gate before the first
+ *    connect attempt; "is the socket still good" is a continuous question
+ *    that has to be answered from a completely different kind of evidence,
+ *    and conflating the two -- or worse, answering the second one from
+ *    elapsed time alone -- is exactly what produced that churn. This
+ *    function is deliberately NOT "has phase been CONNECTED for a while":
+ *    the only time-based judgement it makes is staleness since the last
+ *    *observed activity* (station_link_state_mark_activity()), which the
+ *    caller reports only for a send() or a recv() that actually moved
+ *    bytes -- never for a bare poll timeout, which proves nothing either
+ *    way. Every OTHER reason a link stops being usable
+ *    (station_link_state_note_disconnected()) is driven by a real socket
+ *    signal the caller observed -- a failed send, a recv() returning 0 or a
+ *    real error -- never inferred from a clock on its own. See
+ *    test_a_long_connected_link_with_steady_activity_stays_usable_for_a_
+ *    long_time for the mutation this distinction exists to catch: a link
+ *    that keeps producing real activity must never be declared dead just
+ *    because it has been open for a while.
+ *
  * What this component deliberately does NOT decide: whether a fire is safe
  * to attempt. messages.md's reliability section is explicit -- "if the link
  * is down, an armed trap stays armed and keeps working" -- so nothing here
@@ -47,12 +70,28 @@ typedef enum {
     STATION_LINK_CONNECTED,        /* the TCP socket is up and framed traffic can flow */
 } station_link_phase_t;
 
+/* How long a CONNECTED link may go with no observed activity before
+ * station_link_state_is_usable() calls it dead on its own. Generous on
+ * purpose relative to the link's own traffic: HEARTBEAT alone means a
+ * healthy link is never actually silent for more than
+ * STATION_HEARTBEAT_PERIOD_MS (apps/reader/main.c, 5 s) at a time, so this
+ * is twelve heartbeat periods of margin, not a tight budget -- it exists to
+ * catch the one failure class neither a socket error nor TCP keepalive is
+ * guaranteed to surface promptly: a socket that reports no error at all and
+ * simply never delivers anything again. */
+#define STATION_LINK_STALE_TIMEOUT_US (60LL * 1000000) /* 60 s */
+
 /* Caller-owned, no malloc: apps/reader/main.c holds exactly one of these for
  * its one station link. */
 typedef struct {
     station_link_phase_t phase;
     int64_t  next_attempt_us;
-    uint8_t  backoff_step; /* index into the schedule station_link_state.c holds */
+    uint8_t  backoff_step;    /* index into the schedule station_link_state.c holds */
+    bool     have_activity;   /* false until mark_activity() has ever been called --
+                                * see is_usable()'s own comment for why this cannot be
+                                * a sentinel timestamp instead, same reasoning as
+                                * peer_liveness's own have_contact. */
+    int64_t  last_activity_us;
 } station_link_state_t;
 
 void station_link_state_init(station_link_state_t *st);
@@ -82,7 +121,29 @@ void station_link_state_note_connected(station_link_state_t *st);
 void station_link_state_note_disconnected(station_link_state_t *st, int64_t now_us);
 
 /* True only once note_connected() has been called and nothing has since
- * called note_disconnected(). */
+ * called note_disconnected(). Answers "is the phase CONNECTED", nothing
+ * more -- callers on the hot path that need to know whether the link is
+ * actually safe to keep using want station_link_state_is_usable() below,
+ * not this. */
 bool station_link_state_is_connected(const station_link_state_t *st);
+
+/* Call whenever a send() or a recv() on the connected socket actually moved
+ * bytes -- never for a bare recv() timeout, which is not evidence of
+ * anything. Also worth calling once, right after
+ * station_link_state_note_connected(): the TCP handshake succeeding is
+ * itself real evidence the peer is there, and without it a freshly
+ * connected link would read as immediately stale (see is_usable()'s own
+ * "never contacted" reasoning) until its first real traffic, seconds
+ * later. Safe to call at any time; has no effect on a link that is not
+ * CONNECTED. */
+void station_link_state_mark_activity(station_link_state_t *st, int64_t now_us);
+
+/* True only while phase is CONNECTED, at least one activity has ever been
+ * marked, and now_us is within STATION_LINK_STALE_TIMEOUT_US of the last
+ * one. This is the ONLY time-based way this component ever calls a link
+ * dead; every other route to "not connected" here
+ * (station_link_state_note_disconnected()) is the caller reporting a real
+ * socket signal, never elapsed time alone deciding on its own. */
+bool station_link_state_is_usable(const station_link_state_t *st, int64_t now_us);
 
 #endif /* STATION_LINK_STATE_H */

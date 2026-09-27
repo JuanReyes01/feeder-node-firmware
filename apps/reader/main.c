@@ -2734,11 +2734,30 @@ void reader_main(void)
         if (local_trap_servo_should_be_driven(
                 trap_cycle_state(&local_cycle),
                 (uint32_t)((now_us - last_servo_move_us) / 1000))) {
+            /* Logged only on the IDLE/ARMED/FIRED -> driven edge, never per
+             * loop pass (this runs every 50 ms; servo_driven already latches
+             * true for as long as the drive holds, so this is a real
+             * transition, not a re-affirmation). "state is reported, never
+             * assumed": the multimeter reading on this pin was inconclusive
+             * (0.1 V measured, ~0 V expected released -- probably boost-
+             * converter noise, but "probably" is not "measured"), so the
+             * firmware says outright whether it is driving. */
+            if (!servo_driven) {
+                ESP_LOGI(TAG, "servo: PWM resumed, cycle state %d, angle %d",
+                         (int)trap_cycle_state(&local_cycle), servo_angle_now);
+            }
             servo_write(servo_angle_now);
             servo_driven = true;
         } else if (servo_driven) {
             servo_release();
             servo_driven = false;
+            /* A release while ARMED is this mechanism's own correct, expected
+             * behaviour (commit 6773e51): it latches over-centre, verified on
+             * the bench 2026-09-27 by de-energising the servo with the trap
+             * armed, repeatedly, and watching it stay put with no signal at
+             * all. Not a fault, so this is ESP_LOGI, not a warning. */
+            ESP_LOGI(TAG, "servo: PWM released, cycle state %d, angle %d",
+                     (int)trap_cycle_state(&local_cycle), servo_angle_now);
         }
 
         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);

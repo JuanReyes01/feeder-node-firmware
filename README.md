@@ -1,18 +1,37 @@
 # feeder-node-firmware
 
-ESP-IDF firmware for the two devices at a feeder. One repository, two binaries:
+ESP-IDF firmware for the three devices at a feeder. One repository, three binaries:
 
 - **reader** (device 1) — reads the RFID module over UART, writes every reading to an SD card in the
   format the analysis pipeline ingests, matches reads against a list of target tags, tells the
-  release to fire, and talks to the field station.
-- **release** (device 2) — holds the arm/fire cycle: a person places the cord and presses its own
-  button to wind the servo and hold it against its mechanical stop, and it decides, on its own,
-  whether an incoming FIRE from the reader is a real release or has nothing to act on. No reader
-  antenna, no card, no clock, no station link, and no tag list — the reader still decides *when* to
-  ask for a release; this board only knows *whether it can*.
+  release to fire, and talks to the field station. The live build is `[env:trap]`: one ESP32 carrying
+  both the RFID reader and the servo (`-DREADER_LOCAL_SERVO -DSTATION_LINK_GATEWAY`, servo signal on
+  GPIO26).
+- **release** (device 2) — the two-board alternative, and *not* the configuration in the field. It
+  holds the arm/fire cycle: a person places the cord and presses its own button to wind the servo and
+  hold it against its mechanical stop, and it decides, on its own, whether an incoming FIRE from the
+  reader is a real release or has nothing to act on. No reader antenna, no card, no clock, no station
+  link, and no tag list — the reader still decides *when* to ask for a release; this board only knows
+  *whether it can*. It still builds and is still supported (`[env:release]`,
+  `[env:release_selftest]`). It exists because design.md 3.1 split the boards so that a firing servo
+  cannot sag anything the reader depends on; `[env:trap]` deliberately accepts that risk as the cost
+  of one board doing the whole job.
+- **gateway** (device 3) — bridges the station link between ESP-NOW and USB serial, so no trap and no
+  reader needs Wi-Fi or an access point at all. No Wi-Fi and no IP: it calls
+  `trigger_link_init(GATEWAY_NODE_ID, NULL)` and never associates with anything. Its console is
+  deliberately silenced on UART0 in `[env:gateway]`, because the framed station protocol rides that
+  same wire; use `[env:gateway_diag]` on the bench, with the station disconnected, to get `ESP_LOGx`
+  back.
+
+The permanent path to the station is: trap —ESP-NOW→ gateway —USB serial→ station. This README named
+only two devices until 2026-09-27, which is worth recording rather than quietly fixing: with device 3
+absent from the document, "gateway" reads as a *Wi-Fi* gateway, and an engineer lost an hour to that.
+Anyone flashing `[env:gateway]` and opening a monitor loses more, because the real build prints
+nothing at all.
 
 They share the frame format, the configuration store and the radio layer, which is why they live
-together. They share no wire: everything between the two devices goes over ESP-NOW.
+together. reader↔release and reader↔gateway go over ESP-NOW; gateway↔station is the one wire in the
+chain, USB serial.
 
 The reader replaces the Feather M0 that used to do the logging, and **reuses that stack's Adalogger
 FeatherWing** — a microSD socket on SPI plus a PCF8523 RTC on I²C, with no microcontroller of its

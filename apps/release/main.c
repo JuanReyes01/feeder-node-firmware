@@ -308,12 +308,23 @@ void release_main(void)
     /* Bring-up only: prove the servo, its pack and the PWM wire before
      * anything upstream of them is suspected. servo_init() already parks
      * the arm at TRAP_CYCLE_ANGLE_REST, but a park is a small move that is
-     * easy to miss -- this sweeps rest/fired three times so there is
+     * easy to miss -- this sweeps rest/armed three times so there is
      * nothing to interpret: either the arm moves or it does not, and
-     * whatever is wrong is on this board. */
+     * whatever is wrong is on this board.
+     *
+     * This used to sweep rest/FIRED, which cannot move anything:
+     * TRAP_CYCLE_ANGLE_FIRED and TRAP_CYCLE_ANGLE_REST are both 70 by
+     * definition (trap_cycle.h's own comment -- "firing IS returning to
+     * rest"), so that command was servo_write(70) followed by
+     * servo_write(70), three times, while the log confidently printed two
+     * different numbers. A diagnostic that cannot fail is worse than no
+     * diagnostic: it reports "selftest done" on a servo that was never
+     * asked to move at all. TRAP_CYCLE_ANGLE_ARMED is the angle that
+     * actually differs from rest -- the wall the arming sweep travels to --
+     * so that is what this sweeps against instead. */
     for (int i = 0; i < 3; i++) {
-        ESP_LOGI(TAG, "selftest %d/3: fired (%d deg)", i + 1, TRAP_CYCLE_ANGLE_FIRED);
-        servo_write(TRAP_CYCLE_ANGLE_FIRED);
+        ESP_LOGI(TAG, "selftest %d/3: armed (%d deg)", i + 1, TRAP_CYCLE_ANGLE_ARMED);
+        servo_write(TRAP_CYCLE_ANGLE_ARMED);
         vTaskDelay(pdMS_TO_TICKS(900));
         ESP_LOGI(TAG, "selftest %d/3: rest  (%d deg)", i + 1, TRAP_CYCLE_ANGLE_REST);
         servo_write(TRAP_CYCLE_ANGLE_REST);

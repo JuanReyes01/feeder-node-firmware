@@ -27,6 +27,28 @@ static uint32_t get_u32le(const uint8_t *in)
            ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
 }
 
+static uint16_t get_u16le(const uint8_t *in)
+{
+    return (uint16_t)(in[0] | ((uint16_t)in[1] << 8));
+}
+
+size_t station_encode_hello(const station_hello_t *hello, uint8_t *out, size_t out_cap)
+{
+    if (out_cap < STATION_HELLO_PAYLOAD_BYTES) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    for (int i = 0; i < 3; i++) {
+        *p++ = hello->fw_version[i];
+    }
+    *p++ = hello->app;
+    p = put_u16le(p, hello->targets_version);
+    p = put_u16le(p, hello->boot_count);
+
+    return (size_t)(p - out);
+}
+
 size_t station_encode_heartbeat(const station_heartbeat_t *hb, uint8_t *out, size_t out_cap)
 {
     if (out_cap < STATION_HEARTBEAT_PAYLOAD_BYTES) {
@@ -114,11 +136,6 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
     return true;
 }
 
-static uint16_t get_u16le(const uint8_t *in)
-{
-    return (uint16_t)(in[0] | ((uint16_t)in[1] << 8));
-}
-
 bool station_decode_set_targets(const uint8_t *payload, size_t len, station_set_targets_t *out)
 {
     if (payload == NULL || out == NULL || len < STATION_SET_TARGETS_HEADER_BYTES) {
@@ -155,6 +172,16 @@ bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_s
         return false;
     }
     out->epoch = get_u32le(payload);
+    return true;
+}
+
+bool station_decode_ack(const uint8_t *payload, size_t len, station_ack_t *out)
+{
+    if (len != STATION_ACK_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    out->acked_msg_id = get_u16le(payload);
+    out->status = payload[2];
     return true;
 }
 

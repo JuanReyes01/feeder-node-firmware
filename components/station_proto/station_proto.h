@@ -7,13 +7,15 @@
  * header), never the header itself -- link_frame_encode/decode own that, and
  * apps/reader/main.c is the only place the two meet.
  *
- * HEARTBEAT and CAPTURED uplink, ARM/DISARM/TIME_SYNC downlink, and the
- * armed/fired state that gates a capture live here. HELLO, VISIT, FAULT
- * decode, SET_TARGETS, GET_STATE, GET_BACKLOG and ACK handling are
- * messages.md's job for a later slice, not this one. (FAULT's own encoder
- * is here too -- see station_encode_fault() below -- only its decode side
- * is out of scope, since this firmware only ever sends FAULT, never
- * receives one.)
+ * HEARTBEAT, CAPTURED and HELLO uplink, ARM/DISARM/SET_TARGETS/TIME_SYNC
+ * downlink, ACK decode, and the armed/fired state that gates a capture live
+ * here. VISIT decode, GET_STATE and GET_BACKLOG are still messages.md's job
+ * for a later slice, not this one. (FAULT's own encoder is here too -- see
+ * station_encode_fault() below -- only its decode side is out of scope,
+ * since this firmware only ever sends FAULT, never receives one. Likewise
+ * ACK: this file only ever decodes one, to resolve HELLO's own ack-required
+ * retry -- components/hello_announce -- it never encodes one, since this
+ * firmware does not yet acknowledge anything it receives.)
  *
  * Every width below is pinned in messages.md's uplink/downlink tables, not
  * chosen here. The station's own decoders
@@ -29,6 +31,7 @@
 #include <stdint.h>
 
 /* Uplink message types, messages.md "Uplink, node to station". */
+#define STATION_MSG_HELLO     0x01
 #define STATION_MSG_HEARTBEAT 0x02
 #define STATION_MSG_CAPTURED  0x04
 #define STATION_MSG_FAULT     0x05
@@ -39,6 +42,14 @@
 #define STATION_MSG_DISARM      0x82
 #define STATION_MSG_SET_TARGETS 0x83
 #define STATION_MSG_TIME_SYNC   0x85
+
+/* messages.md lists 0x7F ACK under BOTH the uplink and downlink catalogues,
+ * identical payload shape either way: a node ACKs a downlink command it was
+ * asked to (this firmware does not do that yet -- see this file's own
+ * header comment), and the station ACKs an uplink frame that asked for one
+ * (ack_required, link_frame.h's own LINK_FLAG_ACK_REQUIRED) -- the half this
+ * file's own station_decode_ack() below exists for. */
+#define STATION_MSG_ACK 0x7F
 
 #define STATION_TAG_BYTES 7
 
@@ -68,6 +79,19 @@
 #define STATION_HEARTBEAT_PAYLOAD_BYTES 16
 #define STATION_CAPTURED_PAYLOAD_BYTES  12
 #define STATION_ARM_PAYLOAD_BYTES       4
+#define STATION_HELLO_PAYLOAD_BYTES     8
+#define STATION_ACK_PAYLOAD_BYTES       3
+
+/* messages.md: "app (1, 0 reader / 1 trap)". Only apps/reader/main.c ever
+ * sends HELLO -- apps/release/main.c (device 2) has no station link at all,
+ * only the trigger link to its paired reader -- so this distinguishes that
+ * one build's two configurations: a plain device-1 reader paired with a
+ * separate release board (STATION_APP_READER), against the
+ * READER_LOCAL_SERVO build where this same board owns the whole trap
+ * mechanism directly (STATION_APP_TRAP, see platformio.ini's own [env:trap]
+ * comment for that architecture). */
+#define STATION_APP_READER 0
+#define STATION_APP_TRAP   1
 
 /* messages.md's FAULT row lists four examples for this node's own faults
  * ("reader silent, servo stalled, SD failure, clock unset") but, unlike
@@ -157,6 +181,33 @@
  * possibly-stale arm, since arming still needs a person to place the cord and
  * the station already renders that nothing verified the mechanism. */
 #define STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE 9
+
+/* ---- Uplink: HELLO (0x01) -------------------------------------------------
+ * Field order and widths, messages.md: fw_version[3], app(1),
+ * targets_version(2), boot_count(2) = 8 bytes, little endian -- pinned
+ * against the station's own decoder (feeder_station.domain.payloads::
+ * decode_hello), the same cross-implementation discipline every other
+ * payload in this file already follows.
+ *
+ * This is docs/pending.md's own fix: msg_id restarts at 1 on every boot,
+ * and the station dedups uplinks by (node_id, msg_id) -- so without
+ * something that tells the station a restart happened, every frame after
+ * one collides with an id already on file and is silently discarded as a
+ * replay, while /health keeps reporting a healthy link. boot_count is that
+ * something. Sending it is not enough on its own, though: see
+ * components/hello_announce for the retry-until-acknowledged half this
+ * message needs to actually be seen, and apps/reader/main.c for where
+ * fw_version and boot_count are actually sourced (a git-derived string and
+ * NVS respectively -- neither is available to this host-tested file, which
+ * only ever turns an already-assembled struct into wire bytes). */
+typedef struct {
+    uint8_t  fw_version[3];
+    uint8_t  app;              /* STATION_APP_* */
+    uint16_t targets_version;
+    uint16_t boot_count;
+} station_hello_t;
+
+size_t station_encode_hello(const station_hello_t *hello, uint8_t *out, size_t out_cap);
 
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
@@ -371,6 +422,21 @@ typedef struct {
  * exactly STATION_TIME_SYNC_PAYLOAD_BYTES long, the same discipline
  * station_decode_arm() applies to its own four-byte payload. */
 bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out);
+
+/* ---- Shared: ACK (0x7F), decode only --------------------------------------
+ * Field order, messages.md: acked_msg_id(2), status(1) -- identical shape in
+ * both catalogues; this firmware only ever receives one, as a downlink
+ * acknowledging an uplink it sent with ack_required set. See this file's
+ * own header comment for why there is no station_encode_ack() here. */
+typedef struct {
+    uint16_t acked_msg_id;
+    uint8_t  status;
+} station_ack_t;
+
+/* Decodes an ACK payload. Returns false for anything that is not exactly
+ * STATION_ACK_PAYLOAD_BYTES long, the same discipline every decoder in this
+ * file applies. */
+bool station_decode_ack(const uint8_t *payload, size_t len, station_ack_t *out);
 
 /* ---- Node state: the minimum this node needs to answer correctly --------
  * Four states -- idle, armed, fired, fault -- matching docs/design.md

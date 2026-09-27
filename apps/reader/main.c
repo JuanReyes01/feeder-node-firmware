@@ -2482,12 +2482,19 @@ static void update_status_led(void)
 #define LEDC_SPEED_MODE     LEDC_LOW_SPEED_MODE
 #define LEDC_CHANNEL        LEDC_CHANNEL_0
 
-/* Stops driving the servo: no pulses, so it goes limp and silent. The trap
- * must be holding nothing when this is called -- see
- * local_trap_servo_should_be_driven() for when that is true. */
+/* Stops driving the servo: zero duty means no pulses at all, so it goes limp
+ * and silent. The trap must be holding nothing when this is called -- see
+ * local_trap_servo_should_be_driven() for when that is true.
+ *
+ * Deliberately a zero duty and not ledc_stop(): stopping the channel takes it
+ * out of service, and bringing it back is not simply writing a duty again.
+ * Zero duty leaves the timer and channel configured, so the next real angle
+ * starts the pulses immediately. Measured on the bench 2026-09-26 -- with
+ * ledc_stop() here the trap silenced correctly and then would not arm. */
 static void servo_release(void)
 {
-    ESP_ERROR_CHECK(ledc_stop(LEDC_SPEED_MODE, LEDC_CHANNEL, 0));
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_SPEED_MODE, LEDC_CHANNEL, 0));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_SPEED_MODE, LEDC_CHANNEL));
 }
 
 static void servo_write(int angle)

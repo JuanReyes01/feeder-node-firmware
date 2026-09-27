@@ -52,32 +52,36 @@ This README covers building and running the firmware. Everything else lives once
 
 ## Layout
 
-Current state (P0): `src/main.c` is the **reader** app — it listens to the RFID module and prints
-every tag. The two-button servo prototype now sits in `apps/release/main.c`, unbuilt, waiting for
-P1; its history is intact in git. How one repository produces two binaries is the spike to settle
-when P1 needs both at once.
+One project, three apps. All three are compiled into every image and `src/main.c` picks the entry
+point at build time: `-DAPP_RELEASE` selects `apps/release/main.c`, `-DAPP_GATEWAY` selects
+`apps/gateway/main.c`, and anything else (the `-DAPP_READER` builds) falls through to
+`apps/reader/main.c`. `src/CMakeLists.txt` compiles all four sources; the only difference between
+boards is a flag in `platformio.ini`.
 
-Target state:
+The live trap configuration is `[env:trap]`: one ESP32 carrying both the RFID reader and the servo
+(`-DREADER_LOCAL_SERVO`). The two-board split — a reader board plus a separate release board linked
+over ESP-NOW — still exists as code and as `[env:release]` / `[env:release_selftest]`, but it is not
+the configuration in the field.
 
-```
-components/
-  rfid_reader/     listens on UART 19200 8E1, validates the Modbus frame's CRC16, yields 7-byte tags
-  reading_log/     SD card writes in the ingest CSV format, plus PCF8523 time
-  trigger_link/    ESP-NOW between the paired devices: FIRE, FIRED, PING
-  station_link/    the station link behind an interface: ESP-NOW in the prototype, LoRa only if the site survey says so
-  node_config/     NVS: device id, pairing, target tags and their version, arm state
-  trap_servo/      LEDC servo control, today's main.c logic
-apps/
-  reader/          device 1
-  release/         device 2
-```
+`apps/reader/main.c` is the reader (phases P1 + P2), not `src/main.c` — `src/main.c` is only the
+dispatcher. This section claimed the opposite until 2026-09-27, and the pair of claims it made was
+worse than merely stale: it sent anyone looking for reader logic to a 27-line file that contains
+none, and it called `apps/release/main.c` "unbuilt, waiting for P1" when `src/CMakeLists.txt` had
+been compiling it all along, so a reader could reasonably conclude the release and gateway images
+could not be produced at all and start restructuring the project to fix a problem that did not exist.
 
-ESP-IDF picks up a `components/` directory automatically. How one repository produces two binaries
-under PlatformIO — one project per app sharing `EXTRA_COMPONENT_DIRS`, or one project that selects
-its app at build time — is a spike to settle before writing component code, not after.
+The shared logic lives in `components/`, which ESP-IDF picks up automatically. The plain-C ones are
+host-tested with `pio test -e native`. Read the directory for the current list rather than trusting a
+copy here — the copy that used to sit in this section named `trap_servo/` and `station_link/`, neither
+of which ever existed under those names. The servo path is `servo_pwm` + `trap_cycle` + `local_trap`,
+and the station link is `station_proto` + `station_link_state` + `gateway_route` + `cobs`.
 
-`trigger_link` and `station_link` are separate on purpose. They share a frame format and nothing
-else: one is tuned for milliseconds, the other for delivery over hours.
+How one repository produces several binaries was settled, not left open: one project selecting its
+app at build time. The alternative — one PlatformIO project per app sharing `EXTRA_COMPONENT_DIRS` —
+was rejected because it multiplies build configurations for boards that differ by a single flag.
+
+`trigger_link` and the station-link components are separate on purpose. They share a frame format and
+nothing else: one is tuned for milliseconds, the other for delivery over hours.
 
 ## Build
 

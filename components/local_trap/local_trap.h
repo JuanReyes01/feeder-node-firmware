@@ -128,8 +128,19 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
 
 /* How long the servo keeps being driven after it last had somewhere to go.
  * Long enough for the arm to actually arrive; short enough that a trap at
- * rest is not burning current. */
-#define LOCAL_TRAP_SETTLE_MS 700u
+ * rest is not burning current.
+ *
+ * 700 ms was a guess and it was wrong: on the bench 2026-09-27 a disarm
+ * appeared not to work at all, because the arm needs longer than that to
+ * travel back through a mechanism with real friction, and the drive was being
+ * cut partway. The servo stopped wherever it had got to.
+ *
+ * It is a property of the mechanism, not of this code, so it is overridable
+ * and generous by default. Erring long costs some current on an idle trap;
+ * erring short leaves the arm somewhere nobody chose. */
+#ifndef LOCAL_TRAP_SETTLE_MS
+#define LOCAL_TRAP_SETTLE_MS 3000u
+#endif
 
 /* Should the servo still be driven this pass?
  *

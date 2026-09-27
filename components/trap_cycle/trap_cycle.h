@@ -47,9 +47,30 @@
 
 #include <stdint.h>
 
-/* Trap geometry, in degrees. */
+/* Trap geometry, in degrees.
+ *
+ * Both are overridable per build, and the reason is physical: which angle
+ * corresponds to which real position depends on how the servo horn is mounted
+ * on its spline. Replace a servo and remount the horn a few teeth over, and
+ * the same number points somewhere else -- on the bench 2026-09-27 a new servo
+ * made the arming sweep travel *away* first, because servo_init() parks at
+ * REST and that number was no longer where rest was.
+ *
+ * Remounting the horn is the right fix when the mechanism has not changed,
+ * since these numbers came from the client's own prototype. Swapping them is
+ * the right fix when the mechanism is genuinely mirrored. Neither should
+ * require editing this file, so neither does.
+ *
+ * FIRED equals REST because firing *is* returning to rest -- a single sweep
+ * back. Keep them equal unless the mechanism gains a distinct released
+ * position; RELEASE_SERVO_SELFTEST once swept between them and therefore
+ * could not move the arm at all. */
+#ifndef TRAP_CYCLE_ANGLE_REST
 #define TRAP_CYCLE_ANGLE_REST  70 /* held on boot, before arming            */
-#define TRAP_CYCLE_ANGLE_FIRED 70 /* release: a full sweep back to rest     */
+#endif
+#ifndef TRAP_CYCLE_ANGLE_FIRED
+#define TRAP_CYCLE_ANGLE_FIRED TRAP_CYCLE_ANGLE_REST /* release: back to rest */
+#endif
 
 /* The angle the arm holds once armed. The prototype used 0 -- the servo's
  * own mechanical end -- and `apps/release/main.c` drives one servo_write()
@@ -102,8 +123,19 @@
  * backoff. Derived once here so the implementation and its tests cannot
  * disagree about it -- three tests previously asserted TRAP_CYCLE_ANGLE_ARMED
  * directly, which was only right while the backoff happened to be 0. */
+/* Which way the sweep travels: +1 when the armed angle sits above rest, -1
+ * when below. Which of those a mechanism needs depends on how the servo horn
+ * is mounted and which way the linkage pulls -- on the bench 2026-09-27 a
+ * hardcoded downward sweep moved the arm *out* of the trigger on arm, because
+ * this mechanism needs the other direction. */
+#define TRAP_CYCLE_ARM_DIR \
+    ((TRAP_CYCLE_ANGLE_ARMED >= TRAP_CYCLE_ANGLE_REST) ? 1 : -1)
+
+/* The angle actually held while ARMED: the wall, relaxed *away* from it by the
+ * backoff -- which means subtracting in the direction of travel, not adding a
+ * fixed sign. */
 #define TRAP_CYCLE_ANGLE_HOLD \
-    (TRAP_CYCLE_ANGLE_ARMED + TRAP_CYCLE_HOLD_BACKOFF_DEG)
+    (TRAP_CYCLE_ANGLE_ARMED - TRAP_CYCLE_ARM_DIR * TRAP_CYCLE_HOLD_BACKOFF_DEG)
 
 /* Arming speed: degrees advanced per tick. 1 deg / TRAP_CYCLE_TICK_MS keeps
  * the load gentle so the arm does not slam into the wall. Unchanged from

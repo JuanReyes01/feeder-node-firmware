@@ -77,7 +77,9 @@ static void test_one_tick_steps_one_degree_and_stays_arming(void)
     trap_cycle_tick(&tc);
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ARM_STEP_DEG, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST
+                              + TRAP_CYCLE_ARM_DIR * TRAP_CYCLE_ARM_STEP_DEG,
+                          trap_cycle_angle(&tc));
 }
 
 /* At TRAP_CYCLE_ANGLE_REST (70) stepping 1 deg/tick, the 70th tick lands the
@@ -99,7 +101,8 @@ static void test_after_the_whole_sweep_at_the_wall_but_still_arming(void)
      * mechanical stop and not stall there (see the header). A magic number
      * that merely coincides with a derived one is a test that pins the
      * coincidence instead of the behaviour. */
-    const int sweep = TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ANGLE_ARMED;
+    const int signed_sweep = TRAP_CYCLE_ANGLE_ARMED - TRAP_CYCLE_ANGLE_REST;
+    const int sweep = signed_sweep < 0 ? -signed_sweep : signed_sweep;
     for (int i = 0; i < sweep; i++) {
         trap_cycle_tick(&tc);
     }
@@ -125,7 +128,8 @@ static void test_the_arm_reaches_the_wall_then_relaxes_to_hold(void)
     trap_cycle_init(&tc);
     trap_cycle_on_arm_press(&tc);
 
-    const int sweep = TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ANGLE_ARMED;
+    const int signed_sweep = TRAP_CYCLE_ANGLE_ARMED - TRAP_CYCLE_ANGLE_REST;
+    const int sweep = signed_sweep < 0 ? -signed_sweep : signed_sweep;
     for (int i = 0; i < sweep; i++) {
         trap_cycle_tick(&tc);
     }
@@ -196,7 +200,7 @@ static void test_a_second_press_mid_sweep_does_not_restart_the_sweep(void)
     trap_cycle_on_arm_press(&tc);
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST - 3, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST + TRAP_CYCLE_ARM_DIR * 3, trap_cycle_angle(&tc));
 }
 
 /* ---- Edge case: a press while already ARMED ------------------------------
@@ -296,12 +300,12 @@ static void test_fire_while_arming_is_ignored_and_does_not_disturb_the_sweep(voi
 
     TEST_ASSERT_EQUAL(TRAP_CYCLE_FIRE_IGNORED, result);
     TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST - 2, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST + TRAP_CYCLE_ARM_DIR * 2, trap_cycle_angle(&tc));
 
     /* The sweep continues exactly as if the ignored FIRE had never
      * arrived. */
     trap_cycle_tick(&tc);
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST - 3, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST + TRAP_CYCLE_ARM_DIR * 3, trap_cycle_angle(&tc));
 }
 
 /* A stale or duplicate FIRE after the trap has already released must be
@@ -422,9 +426,55 @@ static void test_reboot_mid_arm_loses_the_wind_and_reports_idle_at_rest(void)
     TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, trap_cycle_angle(&tc));
 }
 
+/* Kill: hardcode the step downward (as it was), which makes an inverted
+ * geometry sweep away from the armed angle instead of towards it -- on the
+ * bench 2026-09-27 that read as "arming moved it backwards, out of the
+ * trigger". */
+static void test_the_sweep_travels_towards_armed_whichever_side_it_is_on(void)
+{
+    /* This file's other tests cover the descending geometry. This one only
+     * has to hold for whichever direction the build is compiled with: the
+     * angle must move *towards* TRAP_CYCLE_ANGLE_ARMED on every tick, never
+     * away from it. */
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+    trap_cycle_on_arm_press(&tc);
+
+    const int start = trap_cycle_angle(&tc);
+    trap_cycle_tick(&tc);
+    const int after = trap_cycle_angle(&tc);
+
+    if (TRAP_CYCLE_ANGLE_ARMED < TRAP_CYCLE_ANGLE_REST) {
+        TEST_ASSERT_TRUE(after < start);
+    } else if (TRAP_CYCLE_ANGLE_ARMED > TRAP_CYCLE_ANGLE_REST) {
+        TEST_ASSERT_TRUE(after > start);
+    } else {
+        TEST_ASSERT_EQUAL_INT(start, after);
+    }
+}
+
+static void test_the_whole_sweep_lands_exactly_on_armed(void)
+{
+    /* However many degrees separate them, and whichever way round, the sweep
+     * arrives at the armed angle and does not overshoot it. */
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+    trap_cycle_on_arm_press(&tc);
+
+    const int travel = TRAP_CYCLE_ANGLE_REST - TRAP_CYCLE_ANGLE_ARMED;
+    const int steps = (travel < 0 ? -travel : travel);
+    for (int i = 0; i < steps; i++) {
+        trap_cycle_tick(&tc);
+    }
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_ARMED, trap_cycle_angle(&tc));
+}
+
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_the_sweep_travels_towards_armed_whichever_side_it_is_on);
+    RUN_TEST(test_the_whole_sweep_lands_exactly_on_armed);
     RUN_TEST(test_init_starts_idle_at_the_rest_angle_even_over_stale_memory);
     RUN_TEST(test_arm_press_from_idle_starts_arming);
     RUN_TEST(test_one_tick_steps_one_degree_and_stays_arming);

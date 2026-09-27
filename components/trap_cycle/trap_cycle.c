@@ -14,7 +14,10 @@
  * boolean instead. */
 static int wall_reached(int angle)
 {
-    return angle <= TRAP_CYCLE_ANGLE_ARMED;
+    /* "At or past the armed angle", in whichever direction this build sweeps.
+     * See TRAP_CYCLE_ARM_DIR for why the direction is not fixed. */
+    return (TRAP_CYCLE_ARM_DIR > 0) ? (angle >= TRAP_CYCLE_ANGLE_ARMED)
+                                    : (angle <= TRAP_CYCLE_ANGLE_ARMED);
 }
 
 void trap_cycle_init(trap_cycle_t *tc)
@@ -51,8 +54,9 @@ void trap_cycle_tick(trap_cycle_t *tc)
         return;
     }
 
-    tc->angle -= TRAP_CYCLE_ARM_STEP_DEG;
-    if (tc->angle < TRAP_CYCLE_ANGLE_ARMED) {
+    tc->angle += TRAP_CYCLE_ARM_DIR * TRAP_CYCLE_ARM_STEP_DEG;
+    if (wall_reached(tc->angle)) {
+        /* Never overshoot the armed angle, whichever way we came at it. */
         tc->angle = TRAP_CYCLE_ANGLE_ARMED;
     }
 }

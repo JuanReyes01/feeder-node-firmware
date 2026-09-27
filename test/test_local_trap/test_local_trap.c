@@ -174,11 +174,40 @@ static void test_a_moving_arm_is_driven(void)
     TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999));
 }
 
-static void test_a_holding_arm_is_driven_for_as_long_as_it_holds(void)
+/* Kill: return true unconditionally for ARMED regardless of
+ * ms_since_angle_change -- the old assumption this comment used to state as
+ * fact ("holding the trap against its own load") is false for this
+ * mechanism: the geometry latches over-centre, verified on the bench
+ * 2026-09-27 by de-energising the servo with the trap armed, repeatedly, and
+ * watching it hold. ARMED now needs power only long enough to arrive, same
+ * as IDLE/FIRED. Confirmed live below. */
+static void test_an_armed_trap_is_driven_only_during_the_settle_window(void)
 {
-    /* ARMED is the trap wound. Releasing the signal here would drop the net. */
     TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 0));
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED,
+                                                       LOCAL_TRAP_SETTLE_MS - 1));
+}
+
+/* This is the whole point of the change: cutting the sustained ARMED drive is
+ * what removes the current draw that used to brown this node out while
+ * armed -- see local_trap_servo_should_be_driven()'s own doc comment. */
+static void test_an_armed_trap_is_released_once_settled(void)
+{
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED,
+                                                        LOCAL_TRAP_SETTLE_MS));
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999));
+}
+
+/* Kill: folding ARMING into the same "settle then release" bucket as ARMED
+ * (e.g. `state != TRAP_CYCLE_IDLE && state != TRAP_CYCLE_FIRED` instead of
+ * `state == TRAP_CYCLE_ARMING`) makes this fail -- ARMING is still
+ * travelling, however long the sweep takes, and must never go limp mid-swing.
+ * Confirmed live below. */
+static void test_arming_is_still_driven_past_the_settle_window(void)
+{
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING,
+                                                        LOCAL_TRAP_SETTLE_MS));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999));
 }
 
 static void test_a_disarmed_arm_is_driven_only_long_enough_to_arrive(void)
@@ -286,7 +315,9 @@ int main(void)
     RUN_TEST(test_an_idle_connected_trap_is_dark_not_blinking);
     RUN_TEST(test_arming_and_fired_report_themselves);
     RUN_TEST(test_a_moving_arm_is_driven);
-    RUN_TEST(test_a_holding_arm_is_driven_for_as_long_as_it_holds);
+    RUN_TEST(test_an_armed_trap_is_driven_only_during_the_settle_window);
+    RUN_TEST(test_an_armed_trap_is_released_once_settled);
+    RUN_TEST(test_arming_is_still_driven_past_the_settle_window);
     RUN_TEST(test_a_disarmed_arm_is_driven_only_long_enough_to_arrive);
     RUN_TEST(test_a_fired_arm_also_stops_being_driven);
     RUN_TEST(test_on_arm_from_idle_starts_arming);

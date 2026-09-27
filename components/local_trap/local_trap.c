@@ -42,11 +42,24 @@ bool local_trap_release_should_report_unreachable(bool has_remote_release, bool 
 bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
                                        uint32_t ms_since_angle_change)
 {
-    if (state == TRAP_CYCLE_ARMING || state == TRAP_CYCLE_ARMED) {
-        /* Moving, or holding the trap against its own load. Both need power. */
+    if (state == TRAP_CYCLE_ARMING) {
+        /* Still travelling towards the wall. Nothing to hold yet, so this
+         * always needs power. */
         return true;
     }
-    /* IDLE or FIRED: nothing to hold. Drive only long enough to arrive. */
+    /* IDLE, ARMED, or FIRED: nothing needs sustained power to hold. The
+     * mechanism latches over-centre once armed -- verified on the bench
+     * 2026-09-27 by de-energising the servo with the trap armed, repeatedly,
+     * and watching it stay put. Driving ARMED forever, as this used to, was
+     * commanding a stop the servo cannot quite reach for the entire armed
+     * period: stall current, sustained, for as long as the trap sat armed --
+     * cutting it is what removes the sustained hold that used to brown this
+     * node out. Drive only long enough to arrive, same as IDLE/FIRED already
+     * did.
+     *
+     * This depends on a mechanical property of THIS mechanism, not on
+     * anything this firmware can verify -- a different latch, or none at
+     * all, would need this revisited. */
     return ms_since_angle_change < LOCAL_TRAP_SETTLE_MS;
 }
 

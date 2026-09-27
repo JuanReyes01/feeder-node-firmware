@@ -150,11 +150,22 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
  * loop wrote an angle every pass unconditionally, including while IDLE, when
  * the trap is holding nothing at all.
  *
- * While ARMING the arm is moving, and while ARMED it is holding the trap, so
- * both must be driven. IDLE and FIRED hold nothing: once the arm has had
- * LOCAL_TRAP_SETTLE_MS to finish travelling, the signal stops and the servo
- * goes limp and silent. Cutting the drive is also the only way this firmware
- * can reduce the draw on a pack that has already browned this board out.
+ * ARMING is the only state that must always be driven: the arm is still
+ * moving and has nowhere to hold yet. IDLE, ARMED, and FIRED all hold
+ * nothing that needs sustained power: the mechanism latches over-centre once
+ * armed, verified on the bench 2026-09-27 by de-energising the servo with
+ * the trap armed -- repeatedly -- and watching it stay put with no signal at
+ * all. That is what makes ARMED safe to release the same way IDLE/FIRED
+ * already were: once the arm has had LOCAL_TRAP_SETTLE_MS to finish
+ * travelling, the signal stops and the servo goes limp and silent. This is
+ * also the fix for the sustained ARMED hold that used to brown this node's
+ * pack out -- driving a stop the servo could not quite reach for the whole
+ * armed period was stall current, sustained, for as long as the trap sat
+ * armed.
+ *
+ * This is a property of THIS mechanism's geometry, not of this code: a
+ * mechanism that does not latch over-centre would need ARMED added back to
+ * the always-driven case above, or it will not actually hold anything.
  *
  * `ms_since_angle_change` is the caller's own clock; this function keeps
  * none, like every other pure component here. */

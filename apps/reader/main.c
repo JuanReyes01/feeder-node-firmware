@@ -1244,6 +1244,50 @@ static void send_reads(const char *reason)
     reads_batch_clear(&reads_batch);
 }
 
+/* Sends the COMMITTED target list as one or more TARGETS (0x07) uplinks --
+ * the answer to a GET_TARGETS (0x87) downlink, and also what runs
+ * unsolicited right after a SET_TARGETS generation completes (see
+ * dispatch_station_frame()'s own STATION_MSG_SET_TARGETS branch below).
+ * Either caller can invoke this any number of times: it only ever reads
+ * `targets` (components/target_list's own target_list_build_reply_frame(),
+ * host-tested there), never mutates it, so answering the same GET_TARGETS
+ * twice -- or racing the unsolicited send against a station's own poll --
+ * just resends the same bytes, satisfying messages.md's "every message must
+ * be safe to apply twice" for this downlink too.
+ *
+ * frame_count is always >= 1 (target_list_reply_frame_count()'s own
+ * contract), so this always sends at least one TARGETS frame, even for a
+ * node that has never received SET_TARGETS -- that frame's own
+ * targets_version (0) is what tells the station "no list yet" apart from
+ * "a lost frame" or "this node never answered at all". */
+static void send_targets_reply(void)
+{
+    uint16_t frame_count = target_list_reply_frame_count(&targets);
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+
+    for (uint16_t seq = 0; seq < frame_count; seq++) {
+        uint16_t version, seq_total;
+        uint8_t count;
+        if (!target_list_build_reply_frame(&targets, seq, &version, &seq_total, &count, tags)) {
+            break; /* cannot happen: seq stays below target_list_reply_frame_count(&targets) */
+        }
+
+        const station_set_targets_t part = {
+            .targets_version = version,
+            .seq = seq,
+            .seq_total = seq_total,
+            .count = count,
+            .tags = (count != 0) ? tags : NULL,
+        };
+        uint8_t payload[TARGET_LIST_WIRE_PAYLOAD_MAX];
+        size_t len = station_encode_targets(&part, payload, sizeof(payload));
+        if (len == 0) {
+            break; /* cannot happen: a chunk this size always fits TARGET_LIST_WIRE_PAYLOAD_MAX */
+        }
+        (void)send_station_frame(STATION_MSG_TARGETS, 0, payload, (uint8_t)len);
+    }
+}
+
 /* microSD over SPI (Adalogger FeatherWing): this reader's own raw record,
  * one line per tag read -- target or not -- independent of and underneath
  * the collapsed VISIT summary the radio will eventually carry. See this
@@ -1984,6 +2028,21 @@ static void dispatch_station_frame(const link_frame_t *frame)
                  * docs/pending.md names, the instant power is cut
                  * before the next line runs. */
                 persist_targets_after_set_targets();
+                /* Unsolicited TARGETS, closing the gap
+                 * adapters/command_sender.py's own docstring admits:
+                 * every list the station pushes is "correct-and-
+                 * unconfirmed, never correct-and-delivered" until
+                 * something reports back. Firing this from COMPLETED
+                 * alone -- never ACCEPTED, never DUPLICATE -- is what
+                 * keeps it from firing on a partial reassembly or an
+                 * unchanged version: COMPLETED is reported at most once
+                 * per genuinely new generation, and a resend of the
+                 * version already committed is reported DUPLICATE
+                 * instead (target_list_apply_part()'s own contract, see
+                 * target_list.h), so this line can never run for a
+                 * SET_TARGETS that re-delivers what this node already
+                 * holds. */
+                send_targets_reply();
             } else if (r == TARGET_LIST_PART_TOO_LARGE) {
                 /* Fail loudly, per target_list.h's own contract: the
                  * previously committed list is untouched, and the
@@ -2001,6 +2060,17 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * still waiting on more parts, and the second changed
              * nothing -- see target_list_part_result_t's own doc
              * comment. */
+        }
+    } else if (frame->msg_type == STATION_MSG_GET_TARGETS) {
+        /* Empty payload -- messages.md: "--, answered with TARGETS", the
+         * same shape GET_STATE uses for HEARTBEAT -- checked the same way
+         * STATION_MSG_DISARM's own payload is checked just above: a frame
+         * declaring payload bytes it should not have is refused rather than
+         * answered. Safe to repeat: send_targets_reply() only ever reads
+         * the COMMITTED list, so answering the same GET_TARGETS twice just
+         * resends the same bytes. */
+        if (station_decode_get_targets(frame->payload, frame->payload_len)) {
+            send_targets_reply();
         }
     } else if (frame->msg_type == STATION_MSG_TIME_SYNC) {
         station_time_sync_t sync;

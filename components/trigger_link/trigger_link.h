@@ -42,8 +42,29 @@
 #include "esp_err.h"
 #include "link_frame.h"
 
+/* The ESP-NOW channel every board on this network shares.
+ *
+ * **This is the one place it is set.** Do not override it per environment and
+ * do not pass it in PLATFORMIO_BUILD_FLAGS: that variable does not reliably
+ * invalidate PlatformIO's build cache, so a rebuild can silently keep objects
+ * compiled with a previous value.
+ *
+ * Why that matters more here than it looks. The channel is a contract between
+ * separate binaries, and **no board can detect that another disagrees**: a
+ * radio hears only its own channel, so two boards compiled with different
+ * numbers each verify themselves against themselves and both conclude they
+ * are correct. The runtime check in apps/reader/main.c compares against *this
+ * same compiled constant* -- it catches an access point dragging the channel
+ * away, never a sibling built differently. Measured on the bench 2026-09-27:
+ * a reader and a gateway, both alive, both logging normally, both reporting
+ * healthy, and completely deaf to each other.
+ *
+ * So the defence is not vigilance, it is having one number. Change it here
+ * and every board changes with it. 6 was chosen because the site's 2.4 GHz
+ * access point sits there; with no AP in the path any free channel works, and
+ * 11 was clear of every network visible at the site. */
 #ifndef TRIGGER_LINK_CHANNEL
-#define TRIGGER_LINK_CHANNEL 1
+#define TRIGGER_LINK_CHANNEL 6
 #endif
 
 #define TRIGGER_LINK_MAC_BYTES 6

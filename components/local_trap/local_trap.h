@@ -175,4 +175,74 @@ bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
 bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
                                                     bool peer_alive);
 
+/* Reboots are frequent on this bench (the operator disconnects the cell
+ * between tests), and local_cycle is RAM-only -- trap_cycle_init() always
+ * yields IDLE at TRAP_CYCLE_ANGLE_REST "regardless of whatever was in memory
+ * before" (trap_cycle.h's own header comment). Before this, the app parked
+ * the servo there on every boot -- so an ARMED trap's own arm physically
+ * moved on reboot and the trap released, in silence, even though the latch
+ * (local_trap_servo_should_be_driven() above) would otherwise have held it
+ * completely untouched. apps/reader/main.c now persists local_cycle's own
+ * (state, angle) to NVS on every state change; this is the pure decision of
+ * what to boot into given whatever that NVS read comes back with.
+ *
+ * The table, exactly:
+ *
+ *   persisted            | on boot                    | why
+ *   --------------------- ----------------------------- --------------------
+ *   ARMED, valid angle    | ARMED, at that angle        | the arm is already
+ *                         |                              there; re-asserting
+ *                         |                              it moves nothing
+ *   FIRED                 | FIRED, at ANGLE_FIRED        | only a person
+ *                         |                              clears FIRED; the
+ *                         |                              persisted angle is
+ *                         |                              ignored, since
+ *                         |                              ANGLE_FIRED ==
+ *                         |                              ANGLE_REST anyway
+ *   ARMING                | IDLE, at REST                | interrupted
+ *                         |                              mid-travel, not
+ *                         |                              over-centre: the
+ *                         |                              cord has already
+ *                         |                              fallen
+ *   nothing / unreadable /| IDLE, at REST                | today's
+ *   IDLE / a corrupt or   |                              conservative
+ *   out-of-range angle    |                              default
+ *
+ * A restored ARMED is an ASSUMPTION, not an observation -- this project's own
+ * rule is "state is reported, never assumed" (docs/protocol/messages.md),
+ * and this is the one place that rule has to bend: NVS says armed, but
+ * nothing this boot has actually looked at the mechanism. If someone moved
+ * the arm by hand while the board was off, this will report armed about a
+ * trap that is not. That is still strictly better than the alternative this
+ * replaces -- silently releasing an armed trap on every reboot -- so it
+ * ships, but the caller MUST log a restored ARMED distinctly from an
+ * observed one (see local_trap_boot_origin_t below and its call site's own
+ * comment in apps/reader/main.c) and must NOT put "restored vs observed" on
+ * the wire: that is a separate decision, not made here.
+ *
+ * `have_persisted` is false for a fresh part or a failed NVS read -- the
+ * caller's own two nvs_get calls, not this function's concern, the same
+ * boundary hello_boot_count_next()'s own `bool found` argument already
+ * draws. `persisted_angle` is validated against the servo's own valid range
+ * (servo_pwm.h's own "clamps to [0, 180]" convention -- this function
+ * rejects instead of clamping, since a clamp would silently move the arm to
+ * a boundary nobody chose). */
+typedef enum {
+    LOCAL_TRAP_BOOT_DEFAULT = 0,          /* nothing to restore: IDLE at REST */
+    LOCAL_TRAP_BOOT_RESTORED_ARMED,       /* ARMED restored -- an ASSUMPTION  */
+    LOCAL_TRAP_BOOT_RESTORED_FIRED,       /* FIRED restored, at ANGLE_FIRED   */
+    LOCAL_TRAP_BOOT_INTERRUPTED_ARMING,   /* mid-sweep, released -> IDLE      */
+} local_trap_boot_origin_t;
+
+typedef struct {
+    trap_cycle_state_t state;
+    int angle;
+    local_trap_boot_origin_t origin; /* which table row applied -- for the
+                                       * caller's own distinct log line */
+} local_trap_boot_state_t;
+
+local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
+                                                       trap_cycle_state_t persisted_state,
+                                                       int persisted_angle);
+
 #endif /* LOCAL_TRAP_H */

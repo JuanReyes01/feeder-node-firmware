@@ -39,6 +39,65 @@ bool local_trap_release_should_report_unreachable(bool has_remote_release, bool 
     return has_remote_release && paired && !peer_alive;
 }
 
+/* [0, 180]: the servo's own valid range (servo_pwm.h's own "clamps angle to
+ * [0, 180]" convention) -- anything outside it did not come from a real
+ * servo_write() this board issued, so it cannot be trusted. */
+static bool angle_in_valid_range(int angle)
+{
+    return angle >= 0 && angle <= 180;
+}
+
+local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
+                                                       trap_cycle_state_t persisted_state,
+                                                       int persisted_angle)
+{
+    local_trap_boot_state_t boot = {
+        .state = TRAP_CYCLE_IDLE,
+        .angle = TRAP_CYCLE_ANGLE_REST,
+        .origin = LOCAL_TRAP_BOOT_DEFAULT,
+    };
+
+    if (!have_persisted) {
+        return boot;
+    }
+
+    switch (persisted_state) {
+    case TRAP_CYCLE_ARMED:
+        if (!angle_in_valid_range(persisted_angle)) {
+            /* Corrupt or out-of-range: cannot trust this record at all --
+             * fall back to the same conservative default as nothing
+             * persisted, rather than clamping into a position nobody
+             * chose. */
+            return boot;
+        }
+        boot.state = TRAP_CYCLE_ARMED;
+        boot.angle = persisted_angle;
+        boot.origin = LOCAL_TRAP_BOOT_RESTORED_ARMED;
+        return boot;
+
+    case TRAP_CYCLE_FIRED:
+        /* The persisted angle is never used here, corrupt or not: FIRED
+         * always parks at ANGLE_FIRED. */
+        boot.state = TRAP_CYCLE_FIRED;
+        boot.angle = TRAP_CYCLE_ANGLE_FIRED;
+        boot.origin = LOCAL_TRAP_BOOT_RESTORED_FIRED;
+        return boot;
+
+    case TRAP_CYCLE_ARMING:
+        /* Not over-centre mid-sweep -- the cord has already fallen. Boot
+         * default (IDLE at REST) applies as-is; only the origin differs, so
+         * the caller can log this distinctly from "nothing persisted". */
+        boot.origin = LOCAL_TRAP_BOOT_INTERRUPTED_ARMING;
+        return boot;
+
+    case TRAP_CYCLE_IDLE:
+    default:
+        /* IDLE is already the default; an unrecognised persisted_state
+         * (a corrupt enum byte) gets the same safe fallback. */
+        return boot;
+    }
+}
+
 bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
                                        uint32_t ms_since_angle_change)
 {

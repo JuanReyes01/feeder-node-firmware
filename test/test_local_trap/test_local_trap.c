@@ -302,6 +302,128 @@ static void test_an_unjudgeable_expiry_is_obeyed_and_flagged(void)
 }
 
 
+/* ---- local_trap_restore_boot_state ----------------------------------------
+ * A reboot loses local_cycle entirely (it is RAM-only) -- see trap_cycle.h's
+ * own header comment on a reboot mid-arm. Without this, the app parks the
+ * servo at TRAP_CYCLE_ANGLE_REST on every boot and an armed trap releases in
+ * silence, even though the latch (see local_trap_servo_should_be_driven()
+ * above) would otherwise have held it untouched. apps/reader/main.c persists
+ * (state, angle) to NVS on every local_cycle state change; this is the pure
+ * decision of what to boot into given whatever that NVS read comes back
+ * with -- the exhaustive table this task's own design spells out, one row
+ * per test. */
+
+/* Nothing persisted (fresh part), or the NVS read itself failed: the
+ * existing, conservative default -- IDLE at rest, same as trap_cycle_init().
+ * Kill: return anything other than IDLE/REST here -- confirmed live below. */
+static void test_restore_with_nothing_persisted_defaults_to_idle_at_rest(void)
+{
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        /* have_persisted */ false, TRAP_CYCLE_ARMED, 50);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, boot.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, boot.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_DEFAULT, boot.origin);
+}
+
+/* ARMED, valid angle: restore ARMED at exactly that angle. The arm is
+ * already there -- re-asserting the same angle moves nothing, holds for the
+ * settle window, then releases (local_trap_servo_should_be_driven() above).
+ * Kill: return IDLE/REST regardless of a persisted ARMED (today's silent
+ * release) -- confirmed live below. */
+static void test_restore_armed_with_a_valid_angle_restores_armed_at_that_angle(void)
+{
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        /* have_persisted */ true, TRAP_CYCLE_ARMED, 50);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, boot.state);
+    TEST_ASSERT_EQUAL_INT(50, boot.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_RESTORED_ARMED, boot.origin);
+}
+
+/* Boundary: 0 and 180 are the servo's own valid range (servo_pwm.h's own
+ * "clamps to [0, 180]"), not corrupt. */
+static void test_restore_armed_accepts_the_boundary_angles(void)
+{
+    local_trap_boot_state_t low = local_trap_restore_boot_state(true, TRAP_CYCLE_ARMED, 0);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, low.state);
+    TEST_ASSERT_EQUAL_INT(0, low.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_RESTORED_ARMED, low.origin);
+
+    local_trap_boot_state_t high = local_trap_restore_boot_state(true, TRAP_CYCLE_ARMED, 180);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMED, high.state);
+    TEST_ASSERT_EQUAL_INT(180, high.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_RESTORED_ARMED, high.origin);
+}
+
+/* Corrupt/out-of-range persisted angle: this project's own rule again
+ * ("state is reported, never assumed") -- an angle this function cannot
+ * trust must not be reported as ARMED at all. Falls back to the same
+ * conservative default as nothing-persisted.
+ * Kill: clamp the angle into range (servo_pwm's own convention) instead of
+ * rejecting the whole record -- confirmed live below. */
+static void test_restore_armed_with_an_out_of_range_angle_falls_back_to_default(void)
+{
+    local_trap_boot_state_t below = local_trap_restore_boot_state(true, TRAP_CYCLE_ARMED, -1);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, below.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, below.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_DEFAULT, below.origin);
+
+    local_trap_boot_state_t above = local_trap_restore_boot_state(true, TRAP_CYCLE_ARMED, 181);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, above.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, above.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_DEFAULT, above.origin);
+}
+
+/* FIRED: only a person clears FIRED, so losing it across a reboot loses the
+ * knowledge that the trap needs clearing -- restore it. Always at
+ * TRAP_CYCLE_ANGLE_FIRED, never the persisted angle: FIRED's whole point is
+ * that ANGLE_FIRED == ANGLE_REST, so nothing moves, and a corrupt angle
+ * alongside a perfectly good FIRED record must not refuse the one fact that
+ * still matters.
+ * Kill: use the persisted angle instead of TRAP_CYCLE_ANGLE_FIRED -- with a
+ * garbage angle this would move the arm on restoring a FIRED trap.
+ * Confirmed live below. */
+static void test_restore_fired_ignores_the_persisted_angle_and_uses_angle_fired(void)
+{
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        /* have_persisted */ true, TRAP_CYCLE_FIRED, /* garbage */ 999);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_FIRED, boot.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_FIRED, boot.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_RESTORED_FIRED, boot.origin);
+}
+
+/* ARMING: the sweep was interrupted mid-travel, which is not over-centre, so
+ * the cord has already pulled the arm back -- the trap is released.
+ * Reporting armed here would be a lie in the dangerous direction ("state is
+ * reported, never assumed" the other way around). Yields IDLE at REST, the
+ * same conservative default, never the persisted angle.
+ * Kill: restore ARMING as ARMED (the mid-sweep angle is not over-centre, so
+ * this would report a trap holding a cord that has already fallen) --
+ * confirmed live below. */
+static void test_restore_arming_is_not_restored_as_armed(void)
+{
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        /* have_persisted */ true, TRAP_CYCLE_ARMING, /* mid-sweep */ 42);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, boot.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, boot.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_INTERRUPTED_ARMING, boot.origin);
+}
+
+/* IDLE persisted is already the default -- folded into the same case, not a
+ * distinct table row, but still worth pinning explicitly. */
+static void test_restore_idle_stays_idle_at_rest(void)
+{
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        /* have_persisted */ true, TRAP_CYCLE_IDLE, 70);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, boot.state);
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, boot.angle);
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_DEFAULT, boot.origin);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -332,5 +454,12 @@ int main(void)
     RUN_TEST(test_release_liveness_no_fault_while_the_release_is_still_alive);
     RUN_TEST(test_release_liveness_no_fault_before_ever_pairing);
     RUN_TEST(test_release_liveness_never_faults_in_the_single_board_configuration);
+    RUN_TEST(test_restore_with_nothing_persisted_defaults_to_idle_at_rest);
+    RUN_TEST(test_restore_armed_with_a_valid_angle_restores_armed_at_that_angle);
+    RUN_TEST(test_restore_armed_accepts_the_boundary_angles);
+    RUN_TEST(test_restore_armed_with_an_out_of_range_angle_falls_back_to_default);
+    RUN_TEST(test_restore_fired_ignores_the_persisted_angle_and_uses_angle_fired);
+    RUN_TEST(test_restore_arming_is_not_restored_as_armed);
+    RUN_TEST(test_restore_idle_stays_idle_at_rest);
     return UNITY_END();
 }

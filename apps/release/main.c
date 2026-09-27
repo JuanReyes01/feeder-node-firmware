@@ -39,6 +39,7 @@
 #include "button_debounce.h"
 #include "link_frame.h"
 #include "peer_liveness.h"
+#include "servo_pwm.h"
 #include "status_led.h"
 #include "trap_cycle.h"
 #include "trigger_link.h"
@@ -112,19 +113,17 @@ static peer_liveness_t reader_liveness;
 static trap_cycle_t cycle;
 static button_debounce_t arm_button;
 
-static uint32_t angle_to_pulse_us(int angle)
-{
-    if (angle < 0) {
-        angle = 0;
-    } else if (angle > 180) {
-        angle = 180;
-    }
-    return SERVO_MIN_US + ((uint32_t)angle * (SERVO_MAX_US - SERVO_MIN_US)) / 180;
-}
-
+/* The angle-to-duty math itself is components/servo_pwm now, host-tested --
+ * apps/reader/main.c's READER_LOCAL_SERVO build needs the exact same two
+ * conversions for its own GPIO26 servo, and a formula this important is
+ * worth proving once, not carrying as two copies each only ever checked by
+ * watching an arm move. This function is now only the ESP-IDF half:
+ * LEDC_DUTY_RES (14 bits) is passed explicitly since servo_pwm.h stays free
+ * of any ESP-IDF include -- see its own header comment. */
 static void servo_write(int angle)
 {
-    uint32_t duty = ((uint64_t)angle_to_pulse_us(angle) << 14) / SERVO_PERIOD_US;
+    uint32_t pulse_us = servo_pwm_angle_to_pulse_us(angle, SERVO_MIN_US, SERVO_MAX_US);
+    uint32_t duty = servo_pwm_pulse_us_to_duty(pulse_us, SERVO_PERIOD_US, (uint32_t)LEDC_DUTY_RES);
     ESP_ERROR_CHECK(ledc_set_duty(LEDC_SPEED_MODE, LEDC_CHANNEL, duty));
     ESP_ERROR_CHECK(ledc_update_duty(LEDC_SPEED_MODE, LEDC_CHANNEL));
 }

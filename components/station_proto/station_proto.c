@@ -166,6 +166,38 @@ bool station_decode_disarm(const uint8_t *payload, size_t len)
     return len == 0;
 }
 
+bool station_decode_get_targets(const uint8_t *payload, size_t len)
+{
+    (void)payload;
+    /* messages.md: GET_TARGETS's payload is "--", the same as DISARM's --
+     * see station_decode_disarm() just above. */
+    return len == 0;
+}
+
+size_t station_encode_targets(const station_set_targets_t *part, uint8_t *out, size_t out_cap)
+{
+    if (part->count != 0 && part->tags == NULL) {
+        return 0; /* internally inconsistent, the same guard station_encode_fault() applies */
+    }
+    size_t total = (size_t)STATION_SET_TARGETS_HEADER_BYTES + (size_t)part->count * STATION_TAG_BYTES;
+    if (out_cap < total) {
+        return 0;
+    }
+
+    uint8_t *p = out;
+    p = put_u16le(p, part->targets_version);
+    p = put_u16le(p, part->seq);
+    p = put_u16le(p, part->seq_total);
+    *p++ = part->count;
+    for (uint8_t i = 0; i < part->count; i++) {
+        for (int j = 0; j < STATION_TAG_BYTES; j++) {
+            *p++ = part->tags[(size_t)i * STATION_TAG_BYTES + j];
+        }
+    }
+
+    return (size_t)(p - out);
+}
+
 bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out)
 {
     if (len != STATION_TIME_SYNC_PAYLOAD_BYTES || payload == NULL || out == NULL) {

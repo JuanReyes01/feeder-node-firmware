@@ -36,12 +36,21 @@
 #define STATION_MSG_CAPTURED  0x04
 #define STATION_MSG_FAULT     0x05
 #define STATION_MSG_READS     0x06
+/* Added 2026-09-27 alongside GET_TARGETS (0x87) below: answers it, and is
+ * also sent unsolicited right after a SET_TARGETS is fully applied -- see
+ * station_encode_targets()'s own header comment further down. */
+#define STATION_MSG_TARGETS   0x07
 
 /* Downlink message types, messages.md "Downlink, station to node". */
 #define STATION_MSG_ARM         0x81
 #define STATION_MSG_DISARM      0x82
 #define STATION_MSG_SET_TARGETS 0x83
 #define STATION_MSG_TIME_SYNC   0x85
+/* Added 2026-09-27: "--", empty payload, answered with TARGETS (0x07) -- the
+ * same shape GET_STATE (0x84, still no node implementation) already uses.
+ * See station_decode_get_targets() and station_encode_targets() further
+ * down. */
+#define STATION_MSG_GET_TARGETS 0x87
 
 /* messages.md lists 0x7F ACK under BOTH the uplink and downlink catalogues,
  * identical payload shape either way: a node ACKs a downlink command it was
@@ -410,6 +419,45 @@ typedef struct {
  * link_frame's own payload_len <= 200 ceiling allows can never produce a
  * length that matches. */
 bool station_decode_set_targets(const uint8_t *payload, size_t len, station_set_targets_t *out);
+
+/* ---- Downlink: GET_TARGETS (0x87) -----------------------------------------
+ * Payload, messages.md: "--", empty -- the same shape GET_STATE already uses
+ * ("ask, and read the answer's own message"). Decoded the same way
+ * station_decode_disarm() decodes DISARM's own empty payload: there is
+ * nothing here to be wrong except a frame that claims payload bytes it
+ * should not have. Kept as its own function for the same reason
+ * station_decode_disarm() is: host-tested here, rather than an inline length
+ * check living untested in apps/reader. */
+bool station_decode_get_targets(const uint8_t *payload, size_t len);
+
+/* ---- Uplink: TARGETS (0x07) -----------------------------------------------
+ * Field order, messages.md: identical to SET_TARGETS's own -- targets_version
+ * (2), seq(2), seq_total(2), count(1), then count x tag[7] -- deliberately
+ * reusing station_set_targets_t as this function's own input struct too,
+ * rather than declaring a second, byte-for-byte identical type: messages.md's
+ * own words for this pair, "the firmware... gains an encoder and a chunker
+ * for a shape it already decodes". Answered to a GET_TARGETS, and also sent
+ * unsolicited right after a SET_TARGETS generation completes
+ * (TARGET_LIST_PART_COMPLETED, components/target_list) -- apps/reader/main.c
+ * is the only caller either way.
+ *
+ * The split of a stored list into seq/seq_total frames is NOT this file's
+ * job: that lives in components/target_list (target_list_build_reply_frame()),
+ * the same split this file already draws for SET_TARGETS reassembly and for
+ * READS batching. This function only ever turns one already-decided chunk's
+ * checked struct into wire bytes -- the exact mirror of
+ * station_decode_set_targets() above. */
+
+/* Encodes one TARGETS payload into out. Returns
+ * STATION_SET_TARGETS_HEADER_BYTES + part->count * STATION_TAG_BYTES, or 0 if
+ * out_cap is too small or part->count is nonzero with part->tags == NULL --
+ * the same "0 means it does not fit or is not well-formed" convention every
+ * other encoder in this file uses. Unlike station_encode_reads(), count == 0
+ * is never refused here: it is a legitimate, well-formed answer (see
+ * components/target_list's own header comment on why count == 0 is a real
+ * instruction, not an error, extended by target_list_build_reply_frame()'s
+ * own comment to "a real answer", not an error, on the way out too). */
+size_t station_encode_targets(const station_set_targets_t *part, uint8_t *out, size_t out_cap);
 
 /* ---- Downlink: TIME_SYNC (0x85) ------------------------------------------
  * Payload, messages.md: epoch(4), little endian -- byte-for-byte the same

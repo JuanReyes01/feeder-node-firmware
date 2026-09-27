@@ -355,6 +355,99 @@ static void test_set_targets_rejects_a_payload_shorter_than_its_own_header(void)
     TEST_ASSERT_FALSE(station_decode_set_targets(tiny, sizeof(tiny), &st));
 }
 
+/* ---- GET_TARGETS (0x87): empty payload, the same shape DISARM already uses */
+
+static void test_get_targets_accepts_the_stations_own_empty_payload(void)
+{
+    TEST_ASSERT_TRUE(station_decode_get_targets(NULL, 0));
+}
+
+static void test_get_targets_rejects_a_payload_that_should_not_exist(void)
+{
+    const uint8_t stray[1] = {0x00};
+    TEST_ASSERT_FALSE(station_decode_get_targets(stray, sizeof(stray)));
+}
+
+/* ---- TARGETS (0x07): identical wire shape to SET_TARGETS, encoded instead
+ * of decoded -- SET_TARGETS_A/SET_TARGETS_EMPTY above are reused verbatim as
+ * this encoder's own expected output, which is the whole point of mirroring
+ * the shape exactly: a TARGETS frame carrying the same fields as a
+ * SET_TARGETS frame must be indistinguishable on the wire. */
+
+static void test_targets_encodes_a_real_single_part_list_matching_set_targets_shape(void)
+{
+    const uint8_t tags[2 * STATION_TAG_BYTES] = {
+        0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+    };
+    const station_set_targets_t part = {
+        .targets_version = 9, .seq = 0, .seq_total = 1, .count = 2, .tags = tags,
+    };
+    size_t len = station_encode_targets(&part, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(SET_TARGETS_A), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(SET_TARGETS_A, out, sizeof(SET_TARGETS_A));
+}
+
+/* Kill: refusing count == 0 the way station_encode_reads() refuses an empty
+ * batch (a plausible copy-paste from that encoder) makes this return 0
+ * instead of STATION_SET_TARGETS_HEADER_BYTES -- confirmed live by adding
+ * `if (part->count == 0) return 0;` at the top. count == 0 must be a real,
+ * well-formed answer here (see this file's own header comment on
+ * station_encode_targets()). */
+static void test_targets_encodes_a_deliberately_empty_list(void)
+{
+    const station_set_targets_t part = {
+        .targets_version = 3, .seq = 0, .seq_total = 1, .count = 0, .tags = NULL,
+    };
+    size_t len = station_encode_targets(&part, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(SET_TARGETS_EMPTY), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(SET_TARGETS_EMPTY, out, sizeof(SET_TARGETS_EMPTY));
+}
+
+static void test_targets_refuses_a_buffer_that_does_not_fit(void)
+{
+    const uint8_t tags[STATION_TAG_BYTES] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    const station_set_targets_t part = {
+        .targets_version = 1, .seq = 0, .seq_total = 1, .count = 1, .tags = tags,
+    };
+    uint8_t tiny[STATION_SET_TARGETS_HEADER_BYTES + STATION_TAG_BYTES - 1];
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_targets(&part, tiny, sizeof(tiny)));
+}
+
+/* Kill: dropping the `count != 0 && tags == NULL` guard makes this dereference
+ * a NULL pointer instead of returning 0 -- this component's own equivalent of
+ * station_encode_fault()'s guard against the same internal inconsistency. */
+static void test_targets_refuses_a_nonzero_count_with_no_tags_pointer(void)
+{
+    const station_set_targets_t part = {
+        .targets_version = 1, .seq = 0, .seq_total = 1, .count = 1, .tags = NULL,
+    };
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_targets(&part, out, sizeof(out)));
+}
+
+/* Round-trips through this file's own decoder -- station_decode_set_targets()
+ * accepts exactly what station_encode_targets() produces, since the two
+ * share one wire shape by construction. */
+static void test_targets_encode_then_decode_round_trips(void)
+{
+    const uint8_t tags[2 * STATION_TAG_BYTES] = {
+        0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+    };
+    const station_set_targets_t part = {
+        .targets_version = 42, .seq = 1, .seq_total = 3, .count = 2, .tags = tags,
+    };
+    size_t len = station_encode_targets(&part, out, sizeof(out));
+
+    station_set_targets_t decoded;
+    TEST_ASSERT_TRUE(station_decode_set_targets(out, len, &decoded));
+    TEST_ASSERT_EQUAL_UINT16(42, decoded.targets_version);
+    TEST_ASSERT_EQUAL_UINT16(1, decoded.seq);
+    TEST_ASSERT_EQUAL_UINT16(3, decoded.seq_total);
+    TEST_ASSERT_EQUAL_UINT8(2, decoded.count);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(tags, decoded.tags, sizeof(tags));
+}
+
 /* ---- TIME_SYNC: cross-implementation vectors, station's own encode_time_sync -
  *
  *   PYTHONPATH=src python3 - <<'PY'
@@ -993,6 +1086,13 @@ int main(void)
     RUN_TEST(test_set_targets_decodes_a_deliberately_empty_list);
     RUN_TEST(test_set_targets_rejects_a_length_that_does_not_match_the_declared_count);
     RUN_TEST(test_set_targets_rejects_a_payload_shorter_than_its_own_header);
+    RUN_TEST(test_get_targets_accepts_the_stations_own_empty_payload);
+    RUN_TEST(test_get_targets_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_targets_encodes_a_real_single_part_list_matching_set_targets_shape);
+    RUN_TEST(test_targets_encodes_a_deliberately_empty_list);
+    RUN_TEST(test_targets_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_targets_refuses_a_nonzero_count_with_no_tags_pointer);
+    RUN_TEST(test_targets_encode_then_decode_round_trips);
     RUN_TEST(test_time_sync_decodes_epoch_zero);
     RUN_TEST(test_time_sync_decodes_a_real_epoch_matching_the_stations_own_encoder);
     RUN_TEST(test_time_sync_rejects_a_payload_that_is_not_exactly_four_bytes);

@@ -317,4 +317,61 @@ size_t target_list_serialize(const target_list_t *tl, uint8_t *out, size_t out_c
  * before this call. */
 bool target_list_deserialize(target_list_t *tl, const uint8_t *in, size_t len);
 
+/* ---- TARGETS (0x07) reply chunking ----------------------------------------
+ * GET_TARGETS (0x87) is answered with the COMMITTED list, split the same way
+ * SET_TARGETS itself is: TARGET_LIST_FRAME_MAX_TAGS tags per frame,
+ * messages.md's own arithmetic, mirrored rather than reinvented. These two
+ * functions are the encoding-side counterpart of target_list_apply_part()
+ * above -- that function turns arriving frames into the committed list; these
+ * turn the committed list back into frames. Neither ever reads
+ * reassembly_open/reassembly_version/staging/received_mask: a GET_TARGETS
+ * answered while a SET_TARGETS reassembly is still open reports only the
+ * OLD, still-committed list, target_list_version()'s own contract extended
+ * to this direction -- see test_reply_targets_version_is_consistent_and_
+ * never_leaks_an_open_reassembly. Safe to call any number of times: neither
+ * function mutates tl, so answering the same GET_TARGETS twice (or the
+ * unsolicited post-SET_TARGETS send racing a station's own poll) just
+ * produces the same bytes again. */
+
+/* How many TARGETS frames (seq 0 .. this value - 1) answering with the
+ * COMMITTED list needs. Always >= 1, even for count == 0: a node with
+ * genuinely nothing to report -- a real, deliberately empty list, OR a node
+ * that has never received SET_TARGETS at all (target_list_version() == 0) --
+ * must still be able to SAY so in exactly one frame, the same convention
+ * SET_TARGETS's own sender already uses for an empty list (see this file's
+ * header comment, "count == 0"). Zero frames would be indistinguishable from
+ * a lost frame or a node that never answered -- precisely the class of
+ * defect docs/pending.md keeps finding. ceil(count / TARGET_LIST_FRAME_MAX_TAGS),
+ * floored at 1. */
+uint16_t target_list_reply_frame_count(const target_list_t *tl);
+
+/* Fills one TARGETS reply frame from the COMMITTED list. Frame `seq` carries
+ * tags [seq * TARGET_LIST_FRAME_MAX_TAGS, min(count, (seq + 1) *
+ * TARGET_LIST_FRAME_MAX_TAGS)) -- position-based, not arrival-order-based,
+ * since by the time this function runs the committed tl->tags array is
+ * already flat and final; nothing here depends on how those tags were
+ * originally assembled.
+ *
+ * *out_version is always target_list_version(tl) -- 0 for "never received",
+ * a real nonzero value for a committed list whether empty or not -- and
+ * *out_seq_total is always target_list_reply_frame_count(tl): both read
+ * fresh from tl on every call, so a caller building a whole answer as a
+ * sequence of calls gets a consistent series as long as nothing commits a
+ * new SET_TARGETS in between (apps/reader/main.c's own dispatch is
+ * synchronous per downlink, so within one GET_TARGETS answer this cannot
+ * happen).
+ *
+ * tags_out must point to at least TARGET_LIST_FRAME_MAX_TAGS *
+ * TARGET_LIST_TAG_BYTES bytes; only *out_count * TARGET_LIST_TAG_BYTES of
+ * them are written, packed tag[7] per entry in wire order -- the same shape
+ * target_list_apply_part()'s own `tags` parameter expects on the way in, so
+ * this buffer can be handed directly to station_proto's encoder (its
+ * station_set_targets_t.tags field) with no repacking.
+ *
+ * Returns false (nothing written to any output parameter) for
+ * seq >= target_list_reply_frame_count(tl). */
+bool target_list_build_reply_frame(const target_list_t *tl, uint16_t seq,
+                                    uint16_t *out_version, uint16_t *out_seq_total,
+                                    uint8_t *out_count, uint8_t *tags_out);
+
 #endif /* TARGET_LIST_H */

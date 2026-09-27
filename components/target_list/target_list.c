@@ -171,6 +171,41 @@ size_t target_list_serialize(const target_list_t *tl, uint8_t *out, size_t out_c
     return (size_t)(p - out);
 }
 
+uint16_t target_list_reply_frame_count(const target_list_t *tl)
+{
+    if (tl->count == 0) {
+        return 1; /* SAYABLE, never silence -- see this function's own header comment */
+    }
+    return (uint16_t)((tl->count + TARGET_LIST_FRAME_MAX_TAGS - 1) / TARGET_LIST_FRAME_MAX_TAGS);
+}
+
+bool target_list_build_reply_frame(const target_list_t *tl, uint16_t seq,
+                                    uint16_t *out_version, uint16_t *out_seq_total,
+                                    uint8_t *out_count, uint8_t *tags_out)
+{
+    uint16_t frame_count = target_list_reply_frame_count(tl);
+    if (seq >= frame_count) {
+        return false;
+    }
+
+    size_t start = (size_t)seq * TARGET_LIST_FRAME_MAX_TAGS;
+    size_t end = start + TARGET_LIST_FRAME_MAX_TAGS;
+    if (end > tl->count) {
+        end = tl->count;
+    }
+    uint8_t count = (uint8_t)(end - start);
+
+    for (uint8_t i = 0; i < count; i++) {
+        memcpy(tags_out + (size_t)i * TARGET_LIST_TAG_BYTES, tl->tags[start + i].tag,
+               TARGET_LIST_TAG_BYTES);
+    }
+
+    *out_version = tl->version;
+    *out_seq_total = frame_count;
+    *out_count = count;
+    return true;
+}
+
 bool target_list_deserialize(target_list_t *tl, const uint8_t *in, size_t len)
 {
     if (len < 4) {

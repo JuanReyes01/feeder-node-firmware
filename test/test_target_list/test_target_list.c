@@ -477,6 +477,175 @@ static void test_version_while_a_reassembly_is_open_still_reports_the_old_commit
     TEST_ASSERT_EQUAL_UINT16(5, target_list_version(&tl));
 }
 
+/* ---- TARGETS (0x07) reply chunking ----------------------------------------
+ * The mirror of this file's own reassembly: GET_TARGETS (0x87) answers with
+ * the COMMITTED list, split into SET_TARGETS-shaped frames the same 27-tag
+ * ceiling already governs (messages.md's arithmetic, TARGET_LIST_FRAME_MAX_TAGS
+ * above). apps/reader/main.c is the only caller; these tests exercise the
+ * pure chunking logic that decides, in host-tested C.
+ */
+
+/* Kill: a frame count that returns 0 for an empty committed list (e.g.
+ * `tl->count / TARGET_LIST_FRAME_MAX_TAGS` with no "floor at 1" case) makes a
+ * node with genuinely nothing to report send ZERO TARGETS frames -- which a
+ * station cannot tell apart from a lost frame or a node that never answered
+ * at all. Confirmed live by removing the `count == 0` special case. */
+static void test_reply_frame_count_for_never_received_is_exactly_one(void)
+{
+    target_list_t tl;
+    target_list_init(&tl); /* version 0: SET_TARGETS never arrived */
+
+    TEST_ASSERT_EQUAL_UINT16(1, target_list_reply_frame_count(&tl));
+}
+
+/* The never-received case must be SAYABLE, and distinguishable from a real,
+ * deliberately empty list (below) -- the only field that can carry that
+ * distinction, given TARGETS mirrors SET_TARGETS's own shape exactly, is
+ * targets_version: 0 here is the honest "no list ever committed" this file's
+ * own target_list_version() already reports, never invented fresh for this
+ * reply path. */
+static void test_reply_frame_for_never_received_reports_version_zero(void)
+{
+    target_list_t tl;
+    target_list_init(&tl);
+
+    uint16_t version, seq_total;
+    uint8_t count;
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    bool ok = target_list_build_reply_frame(&tl, 0, &version, &seq_total, &count, tags);
+
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_EQUAL_UINT16(0, version);
+    TEST_ASSERT_EQUAL_UINT16(1, seq_total);
+    TEST_ASSERT_EQUAL_UINT8(0, count);
+}
+
+/* Kill: reporting the deliberately-empty case with version == 0 too (e.g.
+ * hardcoding *out_version = 0 whenever count == 0, instead of always reading
+ * tl->version) makes this indistinguishable from "never received" above --
+ * confirmed live by hardcoding *out_version = 0 unconditionally. */
+static void test_reply_frame_for_a_deliberately_empty_committed_list_reports_its_real_version(void)
+{
+    target_list_t tl;
+    target_list_init(&tl);
+    target_list_apply_part(&tl, 3, 0, 1, 0, NULL); /* a real, committed, empty list */
+
+    TEST_ASSERT_EQUAL_UINT16(1, target_list_reply_frame_count(&tl));
+
+    uint16_t version, seq_total;
+    uint8_t count;
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    bool ok = target_list_build_reply_frame(&tl, 0, &version, &seq_total, &count, tags);
+
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_EQUAL_UINT16(3, version); /* not 0 -- see this test's own comment */
+    TEST_ASSERT_EQUAL_UINT16(1, seq_total);
+    TEST_ASSERT_EQUAL_UINT8(0, count);
+}
+
+/* Boundary: exactly one full frame's worth of tags (27, TARGET_LIST_FRAME_MAX_TAGS)
+ * must stay ONE reply frame, not split into a second, empty one.
+ *
+ * Kill: a ceiling division written as `(count + FRAME_MAX_TAGS) / FRAME_MAX_TAGS`
+ * (off by one the "always round up" way) reads 2 here instead of 1 --
+ * confirmed live. */
+static void test_reply_frame_count_for_exactly_27_tags_is_one_frame(void)
+{
+    target_list_t tl;
+    target_list_init(&tl);
+
+    uint8_t part[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    build_frame_tags(part, 0x01, TARGET_LIST_FRAME_MAX_TAGS);
+    target_list_apply_part(&tl, 4, 0, 1, TARGET_LIST_FRAME_MAX_TAGS, part);
+
+    TEST_ASSERT_EQUAL_UINT16(1, target_list_reply_frame_count(&tl));
+
+    uint16_t version, seq_total;
+    uint8_t count;
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&tl, 0, &version, &seq_total, &count, tags));
+    TEST_ASSERT_EQUAL_UINT8(TARGET_LIST_FRAME_MAX_TAGS, count);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(part, tags, TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES);
+
+    /* Nothing past the one real frame. */
+    TEST_ASSERT_FALSE(target_list_build_reply_frame(&tl, 1, &version, &seq_total, &count, tags));
+}
+
+/* Boundary: 28 tags -- one past a full frame -- is the first list that MUST
+ * split, into a 27-tag frame and a 1-tag frame.
+ *
+ * Kill: a plain floor division `count / FRAME_MAX_TAGS` (the other off-by-one
+ * direction) reads 1 here instead of 2, and the 28th tag is silently never
+ * reported by any frame -- confirmed live. */
+static void test_reply_frame_count_for_28_tags_splits_into_two_frames(void)
+{
+    target_list_t tl;
+    target_list_init(&tl);
+
+    uint8_t part0[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    build_frame_tags(part0, 0x01, TARGET_LIST_FRAME_MAX_TAGS);
+    uint8_t part1[1 * TARGET_LIST_TAG_BYTES];
+    build_frame_tags(part1, 0xE0, 1);
+    target_list_apply_part(&tl, 4, 0, 2, TARGET_LIST_FRAME_MAX_TAGS, part0);
+    target_list_apply_part(&tl, 4, 1, 2, 1, part1);
+
+    TEST_ASSERT_EQUAL_UINT16(2, target_list_reply_frame_count(&tl));
+
+    uint16_t version, seq_total;
+    uint8_t count;
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&tl, 0, &version, &seq_total, &count, tags));
+    TEST_ASSERT_EQUAL_UINT16(4, version);
+    TEST_ASSERT_EQUAL_UINT16(2, seq_total);
+    TEST_ASSERT_EQUAL_UINT8(TARGET_LIST_FRAME_MAX_TAGS, count);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(part0, tags, TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES);
+
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&tl, 1, &version, &seq_total, &count, tags));
+    TEST_ASSERT_EQUAL_UINT16(4, version);
+    TEST_ASSERT_EQUAL_UINT16(2, seq_total);
+    TEST_ASSERT_EQUAL_UINT8(1, count);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(part1, tags, TARGET_LIST_TAG_BYTES);
+
+    TEST_ASSERT_FALSE(target_list_build_reply_frame(&tl, 2, &version, &seq_total, &count, tags));
+}
+
+/* targets_version must read identically across every chunk of one answer --
+ * the station reassembles TARGETS the same way this file reassembles
+ * SET_TARGETS, and a chunk series that disagreed with itself about its own
+ * version could never complete on the other end.
+ *
+ * Kill: reading `tl->highest_seen_version` instead of `tl->version` (a
+ * plausible mix-up, since both exist on this struct) would still pass every
+ * test above -- highest_seen_version only diverges while a NEWER reassembly
+ * is open, so this test drives exactly that gap: the committed answer must
+ * stay 4 throughout, never leak the open version-5 reassembly. Confirmed
+ * live. */
+static void test_reply_targets_version_is_consistent_and_never_leaks_an_open_reassembly(void)
+{
+    target_list_t tl;
+    target_list_init(&tl);
+
+    uint8_t part0[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    build_frame_tags(part0, 0x01, TARGET_LIST_FRAME_MAX_TAGS);
+    uint8_t part1[1 * TARGET_LIST_TAG_BYTES];
+    build_frame_tags(part1, 0xE0, 1);
+    target_list_apply_part(&tl, 4, 0, 2, TARGET_LIST_FRAME_MAX_TAGS, part0);
+    target_list_apply_part(&tl, 4, 1, 2, 1, part1); /* version 4 committed, 28 tags */
+
+    /* A newer generation starts, but never completes -- version 4 must stay
+     * the committed answer. */
+    target_list_apply_part(&tl, 5, 0, 2, 1, part1);
+
+    uint16_t version, seq_total;
+    uint8_t count;
+    uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&tl, 0, &version, &seq_total, &count, tags));
+    TEST_ASSERT_EQUAL_UINT16(4, version);
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&tl, 1, &version, &seq_total, &count, tags));
+    TEST_ASSERT_EQUAL_UINT16(4, version);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -496,5 +665,11 @@ int main(void)
     RUN_TEST(test_serialize_then_deserialize_round_trips_the_committed_list);
     RUN_TEST(test_deserialize_of_a_corrupt_blob_falls_back_to_no_list);
     RUN_TEST(test_version_while_a_reassembly_is_open_still_reports_the_old_committed_one);
+    RUN_TEST(test_reply_frame_count_for_never_received_is_exactly_one);
+    RUN_TEST(test_reply_frame_for_never_received_reports_version_zero);
+    RUN_TEST(test_reply_frame_for_a_deliberately_empty_committed_list_reports_its_real_version);
+    RUN_TEST(test_reply_frame_count_for_exactly_27_tags_is_one_frame);
+    RUN_TEST(test_reply_frame_count_for_28_tags_splits_into_two_frames);
+    RUN_TEST(test_reply_targets_version_is_consistent_and_never_leaks_an_open_reassembly);
     return UNITY_END();
 }

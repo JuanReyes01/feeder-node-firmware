@@ -141,6 +141,23 @@
  * slower, less specific route. */
 #define STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH 7
 
+/* An ARM whose expires_epoch has already passed, refused rather than obeyed.
+ * Measured on the bench 2026-09-27: an ARM issued at 10:26 was applied at
+ * 10:52 -- the node was unreachable in between, the station kept retrying, and
+ * the trap armed itself half an hour after the operator had walked away. The
+ * station has always put a real expiry on ARM (command_sender.py); this node
+ * decoded it and ignored it. */
+#define STATION_FAULT_ARM_EXPIRED             8
+
+/* An ARM with an expiry the node could not judge, because its own clock is
+ * not trusted -- obeyed anyway, and reported so the gap is visible instead of
+ * silent. Deliberately NOT in the station's FAULT_CODE_REFUSES map: the
+ * command was applied, so cancelling it would be a second lie. A trap that
+ * cannot be armed until its clock syncs would be worse than one that obeys a
+ * possibly-stale arm, since arming still needs a person to place the cord and
+ * the station already renders that nothing verified the mechanism. */
+#define STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE 9
+
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
  * clock_epoch(4), clock_source(1), targets_version(2), reads_today(2),

@@ -68,3 +68,19 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
         return uplink_paired ? STATUS_LED_OFF : STATUS_LED_UNPAIRED;
     }
 }
+
+local_trap_arm_verdict_t local_trap_arm_expiry_verdict(uint32_t expires_epoch,
+                                                       uint32_t now_epoch,
+                                                       bool clock_trusted)
+{
+    if (expires_epoch == 0) {
+        /* messages.md: "0 = until disarmed". Not a deadline at all, so no
+         * clock is needed to honour it. */
+        return LOCAL_TRAP_ARM_ACCEPT;
+    }
+    if (!clock_trusted) {
+        return LOCAL_TRAP_ARM_ACCEPT_UNVERIFIED;
+    }
+    return (now_epoch > expires_epoch) ? LOCAL_TRAP_ARM_REFUSE_EXPIRED
+                                       : LOCAL_TRAP_ARM_ACCEPT;
+}

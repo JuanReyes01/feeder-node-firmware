@@ -230,9 +230,57 @@ static void test_arming_and_fired_report_themselves(void)
 }
 
 
+/* Kill: ignore expires_epoch entirely (the behaviour as shipped -- an ARM
+ * issued at 10:26 armed the trap at 10:52), or refuse when the clock cannot
+ * judge (which would leave a trap with a dead RTC permanently unarmable). */
+static void test_no_expiry_is_always_in_date(void)
+{
+    /* messages.md: 0 means "until disarmed". No clock needed to honour it. */
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT,
+                      local_trap_arm_expiry_verdict(0, 1790000000u, true));
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT,
+                      local_trap_arm_expiry_verdict(0, 1790000000u, false));
+}
+
+static void test_an_arm_still_in_date_is_accepted(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT,
+                      local_trap_arm_expiry_verdict(1790000100u, 1790000000u, true));
+}
+
+static void test_an_arm_past_its_deadline_is_refused(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_REFUSE_EXPIRED,
+                      local_trap_arm_expiry_verdict(1790000000u, 1790000100u, true));
+}
+
+static void test_the_deadline_itself_is_not_yet_past(void)
+{
+    /* Strictly greater: a command expiring exactly now is still in date. */
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT,
+                      local_trap_arm_expiry_verdict(1790000000u, 1790000000u, true));
+}
+
+static void test_an_unjudgeable_expiry_is_obeyed_and_flagged(void)
+{
+    /* An untrusted clock cannot judge a deadline. Obey, and report -- a trap
+     * that cannot arm until its clock syncs is worse, and with a dead backup
+     * cell it would never arm again. */
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT_UNVERIFIED,
+                      local_trap_arm_expiry_verdict(1790000000u, 1790000100u, false));
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_ARM_ACCEPT_UNVERIFIED,
+                      local_trap_arm_expiry_verdict(1790000100u, 1790000000u, false));
+}
+
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_no_expiry_is_always_in_date);
+    RUN_TEST(test_an_arm_still_in_date_is_accepted);
+    RUN_TEST(test_an_arm_past_its_deadline_is_refused);
+    RUN_TEST(test_the_deadline_itself_is_not_yet_past);
+    RUN_TEST(test_an_unjudgeable_expiry_is_obeyed_and_flagged);
     RUN_TEST(test_an_armed_trap_shows_armed_whatever_the_uplink_says);
     RUN_TEST(test_an_idle_trap_nobody_can_hear_blinks);
     RUN_TEST(test_an_idle_connected_trap_is_dark_not_blinking);

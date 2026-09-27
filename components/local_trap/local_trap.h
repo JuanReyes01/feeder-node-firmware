@@ -81,6 +81,30 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
  * and has since gone quiet (!peer_alive). has_remote_release short-circuits
  * the other two in the single-board build, where there is no peer to lose in
  * the first place -- see this file's own header comment. */
+/* What to do with an ARM's expires_epoch. */
+typedef enum {
+    LOCAL_TRAP_ARM_ACCEPT,            /* in date, or no expiry at all        */
+    LOCAL_TRAP_ARM_ACCEPT_UNVERIFIED, /* cannot judge: obey, but report it   */
+    LOCAL_TRAP_ARM_REFUSE_EXPIRED,    /* judged, and it has passed           */
+} local_trap_arm_verdict_t;
+
+/* Should this ARM still be obeyed?
+ *
+ * messages.md: `expires_epoch` of 0 means "until disarmed", so it is never
+ * stale. Anything else is a real deadline, and judging it needs a clock the
+ * node can trust -- which it does not always have: the RTC takes a moment to
+ * sync after a cold boot, and a dead backup cell means never.
+ *
+ * When it cannot judge, it obeys and says so. Refusing would be the safer
+ * half of the trade in isolation, but a trap that cannot be armed until its
+ * clock syncs is a trap that cannot be used, and with a dead RTC it would
+ * never arm again. Arming still requires a person to place the cord, and the
+ * station already shows that nothing verified the mechanism. The client made
+ * this call on 2026-09-27. */
+local_trap_arm_verdict_t local_trap_arm_expiry_verdict(uint32_t expires_epoch,
+                                                       uint32_t now_epoch,
+                                                       bool clock_trusted);
+
 /* Which LED mode a single-board trap should show.
  *
  * The two-board design splits this deliberately: the reader's LED reports the

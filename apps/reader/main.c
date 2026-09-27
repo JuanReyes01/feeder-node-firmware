@@ -47,9 +47,9 @@
  *     a capture -- rather than this file merely flipping a local bit while
  *     a wound servo keeps stalling against its stop.
  *
- * READER_LOCAL_SERVO (a new build, alongside STATION_LINK_WIFI and
- * STATION_LINK_GATEWAY above, the same additive way): the servo signal was
- * physically rewired from the release board's own PWM pin onto THIS
+ * READER_LOCAL_SERVO (a new build, alongside STATION_LINK_GATEWAY above,
+ * the same additive way): the servo signal was physically rewired from the
+ * release board's own PWM pin onto THIS
  * board's GPIO26 -- one ESP32 is now the whole trap, and arming is a
  * command from the station instead of a button at the feeder. Every
  * paragraph above describes the two-board split and is otherwise
@@ -149,57 +149,14 @@
 #include "trap_cycle.h"
 #include "trigger_link.h"
 
-/* The Wi-Fi station-link build. Everything below this guard is additive:
- * the default build (no STATION_LINK_WIFI) keeps talking to the station
- * over the USB-serial UART0 path exactly as before -- see this file's own
- * header comment on why a bench link and a field link are both real
- * requirements this firmware must serve, not a replacement of one by the
- * other. */
-#ifdef STATION_LINK_WIFI
-#include <errno.h>
-
-#include "esp_event.h"
-#include "esp_netif.h"
-#include "esp_wifi.h"
-#include "freertos/event_groups.h"
-#include "freertos/queue.h"
-#include "lwip/sockets.h"
-
-#include "station_link_state.h"
-
-/* Real credentials live outside version control -- see
- * apps/reader/wifi_credentials.h.example's own header comment. __has_include
- * rather than a hard #include: a fresh clone with no local file still
- * builds, just with nothing to associate to, which fails loudly and
- * honestly (Wi-Fi never associates, every HEARTBEAT keeps reporting no
- * link) rather than needing every contributor to create the file just to
- * compile. */
-#if __has_include("wifi_credentials.h")
-#include "wifi_credentials.h"
-#endif
-#ifndef STATION_WIFI_SSID
-#define STATION_WIFI_SSID ""
-#endif
-#ifndef STATION_WIFI_PASS
-#define STATION_WIFI_PASS ""
-#endif
-#ifndef STATION_HOST_IP
-#define STATION_HOST_IP "0.0.0.0"
-#endif
-/* 8765 is pinned by docs/protocol/messages.md, not chosen here -- see
- * wifi_credentials.h.example for why that had to be settled in the protocol
- * rather than independently on each side of the link. */
-#ifndef STATION_HOST_PORT
-#define STATION_HOST_PORT 8765
-#endif
-#endif /* STATION_LINK_WIFI */
-
-/* The ESP-NOW/USB-gateway station-link build. Also additive, same rule as
- * STATION_LINK_WIFI above: the default build is untouched, and this is a
- * third alternative to it, not a replacement -- see this file's own header
- * comment. No new includes are needed here: trigger_link.h, link_frame.h
- * and cobs.h are already included above, and this build reuses all three
- * exactly as the trigger link itself already does. */
+/* The ESP-NOW/USB-gateway station-link build. Additive: the default build
+ * (no STATION_LINK_GATEWAY) keeps talking to the station over the
+ * USB-serial UART0 path exactly as before -- see this file's own header
+ * comment on why a bench link and a field link are both real requirements
+ * this firmware must serve, not a replacement of one by the other. No new
+ * includes are needed here: trigger_link.h, link_frame.h and cobs.h are
+ * already included above, and this build reuses all three exactly as the
+ * trigger link itself already does. */
 
 /* The single-board trap build: this board's GPIO26 now carries the servo
  * PWM signal that used to leave this board entirely over ESP-NOW -- see
@@ -669,64 +626,11 @@ static void restore_trap_state_from_nvs(void)
  * ONE place a STATION_LINK_GATEWAY build calls it from -- an already-
  * decoded LINK_MSG_STATION_DOWNLINK payload IS a station-protocol
  * link_frame_t, ready for the same dispatch every other transport already
- * uses, and this build's own single tag-reading task -- unlike
- * STATION_LINK_WIFI's separate station_link_task() -- has no second
+ * uses, and this build's own single tag-reading task has no second
  * FreeRTOS context to hand it to first, so there is no queue to cross and
  * nothing to wait for definition-order elsewhere in the file. */
 static void dispatch_station_frame(const link_frame_t *frame);
 #endif /* STATION_LINK_GATEWAY */
-
-#ifdef STATION_LINK_WIFI
-/* Everything below is owned by exactly one of two contexts, never both:
- * the loop in station_link_task() below, or apps/reader/main.c's own
- * tag-reading loop. The two only ever talk through station_rx_queue and
- * station_tx_queue, both non-blocking on the tag-reading loop's side --
- * see send_station_frame()'s and service_station_link()'s own STATION_LINK_WIFI
- * bodies. This is the same reason trigger_link.c queues received ESP-NOW
- * frames rather than handling them in its radio callback: a shared struct
- * touched from two FreeRTOS tasks without a queue between them is exactly
- * the kind of race this project does not want to reason about per call
- * site. */
-#define STATION_RX_ITEM_BYTES COBS_MAX_FRAME_BYTES
-typedef struct {
-    uint8_t buf[STATION_RX_ITEM_BYTES];
-    size_t  len;
-} station_rx_item_t;
-
-#define STATION_TX_ITEM_BYTES (COBS_MAX_ENCODED_BLOCK_BYTES + 1) /* + the wire delimiter */
-typedef struct {
-    uint8_t buf[STATION_TX_ITEM_BYTES];
-    size_t  len;
-} station_tx_item_t;
-
-/* Small: a HEARTBEAT every few seconds and the rare downlink is all this
- * link ever carries (messages.md's own budget), and a queue this shallow
- * still holds several seconds of outage without needing an unbounded
- * buffer -- see send_station_frame()'s STATION_LINK_WIFI body for what
- * happens once it is actually full (the oldest kind of "the station is
- * down" this project already tolerates: the next HEARTBEAT or READS resend
- * catches up, same as messages.md's own "state = fired current in every
- * beat"). */
-#define STATION_QUEUE_DEPTH 8
-
-static QueueHandle_t station_rx_queue;
-static QueueHandle_t station_tx_queue;
-static station_link_state_t station_link;
-static int station_socket_fd = -1;
-
-static EventGroupHandle_t station_wifi_events;
-#define STATION_WIFI_GOT_IP_BIT (1 << 0)
-
-/* Set only from station_wifi_event_handler() (a different FreeRTOS task's
- * context, the system event task), read only from check_trigger_link_channel()
- * in the tag-reading loop -- volatile, not a queue, because it is a single
- * byte the reader only ever needs the latest value of, the same shape
- * led_edges below already uses for the same reason. 0 means "no
- * WIFI_EVENT_HOME_CHANNEL_CHANGE observed yet this boot", which
- * check_trigger_link_channel() must not mistake for channel 0 (channel
- * numbering starts at 1). */
-static volatile uint8_t station_wifi_home_channel = 0;
-#endif /* STATION_LINK_WIFI */
 
 static uint16_t reads_today = 0;
 static int64_t last_heartbeat_us = 0;
@@ -898,7 +802,7 @@ static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
 #define STATION_BAUD       115200
 #define STATION_RX_CHUNK   64
 
-#if !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
+#ifndef STATION_LINK_GATEWAY
 static void station_uart_init(void)
 {
     const uart_config_t config = {
@@ -922,20 +826,19 @@ static void station_uart_init(void)
 /* Installed via esp_log_set_vprintf() so every ESP_LOGx call in this build
  * becomes a no-op instead of a write to UART0. See station_uart_init()'s
  * comment for why the two cannot share the wire. Neither this function nor
- * station_uart_init() above has a caller in a STATION_LINK_WIFI or
- * STATION_LINK_GATEWAY build -- UART0 stays the console the whole time in
- * both, since neither puts the framed protocol there (Wi-Fi carries it over
- * TCP; the gateway build carries it over ESP-NOW to apps/gateway/main.c
- * instead -- see send_station_frame()'s own STATION_LINK_GATEWAY branch) --
- * so both are compiled out entirely rather than left as dead code a stray
- * build flag might still warn about. */
+ * station_uart_init() above has a caller in a STATION_LINK_GATEWAY build --
+ * UART0 stays the console the whole time there, since that build's own
+ * station traffic never touches it either (it rides ESP-NOW to
+ * apps/gateway/main.c instead -- see send_station_frame()'s own
+ * STATION_LINK_GATEWAY branch) -- so both are compiled out entirely rather
+ * than left as dead code a stray build flag might still warn about. */
 static int silence_console_logging(const char *fmt, va_list args)
 {
     (void)fmt;
     (void)args;
     return 0;
 }
-#endif /* !STATION_LINK_WIFI && !STATION_LINK_GATEWAY */
+#endif /* !STATION_LINK_GATEWAY */
 
 /* flags is LINK_FLAG_ACK_REQUIRED for HELLO (send_hello() below) and 0 for
  * every other uplink this file sends -- HEARTBEAT, CAPTURED, FAULT and READS
@@ -989,314 +892,12 @@ static uint16_t send_station_frame(uint8_t msg_type, uint8_t flags, const uint8_
         return 0;
     }
 
-#ifdef STATION_LINK_WIFI
-    /* Non-blocking, and silently dropped if the queue is already full: this
-     * function is called from the tag-reading loop (maybe_send_heartbeat(),
-     * send_captured(), send_fault(), send_reads()), which must never wait on
-     * a socket the station link's own background task owns -- see this
-     * file's own header comment on why nothing about a network may block a
-     * fire, an SD write or the arm button. A dropped HEARTBEAT or READS
-     * batch during an outage is recovered by the next one; a dropped
-     * CAPTURED still lives in node_state as state = fired and is repeated in
-     * every HEARTBEAT after it, exactly as messages.md's own reliability
-     * section describes. */
-    station_tx_item_t item;
-    memcpy(item.buf, encoded, encoded_len);
-    item.buf[encoded_len] = COBS_DELIMITER;
-    item.len = encoded_len + 1;
-    xQueueSend(station_tx_queue, &item, 0);
-#else
     uart_write_bytes(STATION_UART, (const char *)encoded, encoded_len);
     const uint8_t delimiter = COBS_DELIMITER;
     uart_write_bytes(STATION_UART, (const char *)&delimiter, 1);
-#endif /* STATION_LINK_WIFI */
 #endif /* !STATION_LINK_GATEWAY */
     return msg_id;
 }
-
-#ifdef STATION_LINK_WIFI
-
-/* WIFI_EVENT/IP_EVENT are delivered on the system event task, a different
- * FreeRTOS task from both the tag-reading loop and station_link_task()
- * below -- this handler only ever sets bits/flags for one of the other two
- * to notice on their own next pass, never touches a socket, a queue send
- * target, or node_state directly. See station_wifi_home_channel's own
- * comment for why a plain volatile is enough for that one field. */
-static void station_wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    (void)arg;
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        xEventGroupClearBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT);
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        xEventGroupSetBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT);
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_HOME_CHANNEL_CHANGE) {
-        /* "doesn't occur when scanning" (the event's own Espressif doc
-         * comment): every report here is a real, settled home channel --
-         * the one this radio's ESP-NOW peers (channel 0, "use the current
-         * channel") are actually riding, per esp_now.h. */
-        const wifi_event_home_channel_change_t *ev = (const wifi_event_home_channel_change_t *)data;
-        station_wifi_home_channel = ev->new_chan;
-    }
-}
-
-/* check_trigger_link_channel() (below, called once per loop pass) is the
- * function that actually reports this -- moved next to
- * check_release_liveness() since it needs send_fault(), defined later in
- * this file. */
-
-/* Owns the one TCP socket this build ever opens: connects, reconnects on
- * backoff (station_link_state_t), drains station_tx_queue into the socket,
- * and feeds every received byte through station_rx_stream, pushing whole
- * decoded frames onto station_rx_queue for the tag-reading loop to dispatch.
- *
- * Runs as its own FreeRTOS task specifically so its own blocking calls --
- * connect() foremost, which can take real seconds -- never touch the task
- * that reads tags, decides to fire, and services the arm button. Contrast
- * with esp_now_send() (trigger_link_send(), used by ask_the_release_to_fire()):
- * that call returns immediately and only ever contends for actual radio
- * airtime with this task's own Wi-Fi traffic, arbitrated by the Wi-Fi
- * driver's own MAC layer below anything this firmware's application code
- * controls -- not something this task, or any FreeRTOS priority set here,
- * can add a queue delay to. That airtime-sharing cost is real and, as of
- * this change, unmeasured on real hardware (design.md's own 6.3/6.9 ms
- * trigger-latency numbers were taken without a Wi-Fi station association
- * contending for the radio) -- flagged here rather than asserting a number
- * this session has no bench to produce. */
-static void station_link_task(void *arg)
-{
-    (void)arg;
-
-    for (;;) {
-        int64_t now = esp_timer_get_time();
-
-        if (station_link_state_is_connected(&station_link)) {
-            /* Real bug, fixed here: this used to be gated on
-             * station_link_state_is_connected() alone, and a link that was
-             * genuinely working -- heartbeats landing, zero decode errors --
-             * was being closed and redialled on a fixed schedule regardless.
-             * is_usable() answers a different, continuous question ("has
-             * this socket actually proven itself recently") from a
-             * completely different kind of evidence (station_link_state_
-             * mark_activity(), called below only on a send/recv that moved
-             * real bytes) -- never from how long the phase has merely been
-             * CONNECTED. See components/station_link_state's own header
-             * comment and test_a_long_connected_link_with_steady_activity_
-             * stays_usable_for_a_long_time for the mutation this line
-             * exists to fail. */
-            if (!station_link_state_is_usable(&station_link, now)) {
-                close(station_socket_fd);
-                station_socket_fd = -1;
-                station_link_state_note_disconnected(&station_link, now);
-                ESP_LOGW(TAG, "station link: no activity for over %d s, treating as dead",
-                         (int)(STATION_LINK_STALE_TIMEOUT_US / 1000000));
-                continue;
-            }
-
-            station_tx_item_t tx;
-            bool broke = false;
-            const char *broke_reason = "";
-            while (xQueueReceive(station_tx_queue, &tx, 0) == pdTRUE) {
-                int sent = send(station_socket_fd, tx.buf, tx.len, 0);
-                if (sent < 0) {
-                    broke = true;
-                    broke_reason = "send() failed";
-                    break;
-                }
-                station_link_state_mark_activity(&station_link, now);
-            }
-
-            if (!broke) {
-                uint8_t chunk[64];
-                int n = recv(station_socket_fd, chunk, sizeof(chunk), 0); /* bounded by SO_RCVTIMEO below */
-                if (n > 0) {
-                    station_link_state_mark_activity(&station_link, now);
-                    for (int i = 0; i < n; i++) {
-                        station_rx_item_t item;
-                        if (cobs_stream_feed(&station_rx_stream, chunk[i], item.buf, sizeof(item.buf), &item.len)) {
-                            xQueueSend(station_rx_queue, &item, pdMS_TO_TICKS(50));
-                        }
-                    }
-                } else if (n == 0) {
-                    broke = true; /* orderly close from the station's end */
-                    broke_reason = "recv() returned 0 (peer closed)";
-                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT) {
-                    broke = true; /* a real socket error, not just the recv() timeout */
-                    broke_reason = strerror(errno);
-                }
-            }
-
-            if (broke) {
-                close(station_socket_fd);
-                station_socket_fd = -1;
-                station_link_state_note_disconnected(&station_link, esp_timer_get_time());
-                /* The reason is worth keeping in the log, not just "lost":
-                 * without it, telling a real socket failure apart from
-                 * whatever caused the churn this component's own is_usable()
-                 * split was written to fix takes a fresh capture every time. */
-                ESP_LOGW(TAG, "station link: connection lost (%s), backing off", broke_reason);
-            }
-            continue; /* recv()'s own SO_RCVTIMEO paces this loop; no extra delay needed */
-        }
-
-        if (!station_link_state_should_attempt_connect(&station_link, now)) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
-        }
-
-        station_link_state_note_connecting(&station_link);
-
-        /* This is the survivable answer to a DHCP client that never gets an
-         * address at all -- a genuinely flaky AP, an exhausted lease pool,
-         * anything short of the netif-attach ordering bug this file's own
-         * station_wifi_create_netif() comment documents (which crashed
-         * before this wait was ever reached, and is a different failure).
-         * No association-succeeded/GOT-IP-never-arrives case here waits
-         * forever or spins: 15 s times out, the attempt is marked failed,
-         * and station_link_state's own backoff (host-tested,
-         * components/station_link_state) decides when to try again --
-         * never faster than "must not spin on a network that is not
-         * there" allows. */
-        EventBits_t bits = xEventGroupGetBits(station_wifi_events);
-        if (!(bits & STATION_WIFI_GOT_IP_BIT)) {
-            esp_wifi_connect(); /* ESP_ERR_WIFI_CONN if one is already in flight -- harmless, ignored */
-            bits = xEventGroupWaitBits(station_wifi_events, STATION_WIFI_GOT_IP_BIT, pdFALSE, pdTRUE,
-                                        pdMS_TO_TICKS(15000));
-        }
-        if (!(bits & STATION_WIFI_GOT_IP_BIT)) {
-            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
-            continue;
-        }
-
-        int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (fd < 0) {
-            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
-            continue;
-        }
-
-        struct sockaddr_in addr = { 0 };
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons((uint16_t)STATION_HOST_PORT);
-        inet_pton(AF_INET, STATION_HOST_IP, &addr.sin_addr);
-
-        struct timeval rcv_timeout = { .tv_sec = 0, .tv_usec = 200000 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
-
-        /* Half-open detection: without this, a station process that
-         * vanishes without sending a FIN or RST (a crash, a network
-         * partition) leaves this socket looking perfectly healthy -- a
-         * write() buffers locally and "succeeds", and lwIP's own unacked-
-         * segment retransmission timeout is minutes, not seconds. TCP
-         * keepalive makes the OS itself notice within tens of seconds
-         * instead, and surfaces it to this loop as a recv()/send() error
-         * (ECONNABORTED, per lwIP's own err_to_errno() table -- not the
-         * plain recv()-timeout errno this loop already treats as benign),
-         * exactly like any other broken connection.
-         *
-         * 30 s idle, one probe every 10 s, three tries: a real silence has
-         * to last a full 60 s before this fires at all, deliberately no
-         * tighter than STATION_LINK_STALE_TIMEOUT_US
-         * (components/station_link_state) -- the two are two independent
-         * backstops for the same failure (an unresponsive peer), not a
-         * schedule either one should race. A previous, tighter setting
-         * here (10 s idle) was one of the suspects investigated for a real
-         * churn bug (a healthy link being redialled every ~15 s); the
-         * actual cause turned out to be is_usable() not existing yet, not
-         * this constant, but 30 s idle is the more defensible choice
-         * regardless -- a wireless link can have a genuinely quiet ten
-         * seconds without being dead. */
-        int keepalive = 1;
-        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-        int keepidle = 30, keepintvl = 10, keepcnt = 3;
-        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
-        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
-        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
-
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            close(fd);
-            station_link_state_note_disconnected(&station_link, esp_timer_get_time());
-            continue;
-        }
-
-        station_socket_fd = fd;
-        cobs_stream_init(&station_rx_stream);
-        station_link_state_note_connected(&station_link);
-        /* The handshake completing is itself real evidence the station is
-         * there -- without this, is_usable() would read this brand new
-         * connection as immediately stale (no activity ever marked) until
-         * its first real send or recv, up to STATION_HEARTBEAT_PERIOD_MS
-         * later. See station_link_state_mark_activity()'s own comment. */
-        station_link_state_mark_activity(&station_link, esp_timer_get_time());
-        ESP_LOGI(TAG, "station link: TCP connected to %s:%d", STATION_HOST_IP, (int)STATION_HOST_PORT);
-    }
-}
-
-/* trigger_link_init()'s before_wifi_init hook (see its own header comment
- * for exactly why this exact window, and what goes wrong otherwise): this
- * is the fix for a real crash, reproduced on hardware, that this comment's
- * own bug report is worth restating for the next person tempted to move
- * this call "later, once the rest of the station link is set up" the way
- * a first version of this file did.
- *
- * Calling esp_netif_create_default_wifi_sta() after esp_wifi_start() lets
- * association and even esp_netif_dhcpc_start() run (logged as "dhcp client
- * start failed" -- a real, survivable ESP_LOGE, not itself the crash) but
- * silently skips esp_netif_action_start() -- the handler ESP-IDF's own
- * wifi_default.c registers for WIFI_EVENT_STA_START, which is exactly what
- * calls esp_netif_lwip_add() and the sanity check
- * (esp_netif_config_sanity_check()) that would otherwise catch a
- * misconfigured netif loudly, at boot, instead of on the first packet the
- * radio receives. WIFI_EVENT_STA_START only ever fires once, at
- * esp_wifi_start() -- register the handler after it already fired, and it
- * never runs at all. The observed failure: association succeeds, DHCP
- * logs a (recoverable) error, and the next received frame calls through
- * esp_netif->lwip_input_fn while it is still NULL --
- * Guru Meditation Error, InstrFetchProhibited, PC 0x00000000. Confirmed via
- * xtensa-esp32-elf-addr2line against the exact crashing firmware.elf:
- * esp_netif_receive() (esp_netif_lwip.c:1463), called from
- * wifi_sta_receive() (wifi_netif.c) -- the netif's own receive path, not
- * this file's code. */
-static void station_wifi_create_netif(void)
-{
-    /* Returns the created netif itself, not an esp_err_t -- NULL only on an
-     * already-created default STA netif or allocation failure, neither of
-     * which should ever happen at this one call site. */
-    if (esp_netif_create_default_wifi_sta() == NULL) {
-        ESP_ERROR_CHECK(ESP_FAIL);
-    }
-}
-
-/* Wi-Fi STA association config and the station link's background task.
- * Called after trigger_link_init() -- see this file's own reader_main() for
- * why: trigger_link_init() is what already brought up esp_wifi/esp_netif/
- * esp_event, created and attached the default STA netif (via the
- * before_wifi_init hook -- station_wifi_create_netif() above -- passed into
- * that same call), and put the radio in STA mode. This only adds this
- * node's own AP credentials and a second consumer (this station link) of
- * the same Wi-Fi driver instance ESP-NOW already shares. */
-static void station_wifi_init(void)
-{
-    station_link_state_init(&station_link);
-    station_rx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_rx_item_t));
-    station_tx_queue = xQueueCreate(STATION_QUEUE_DEPTH, sizeof(station_tx_item_t));
-    station_wifi_events = xEventGroupCreate();
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                                         &station_wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                                         &station_wifi_event_handler, NULL, NULL));
-
-    wifi_config_t wifi_config = { 0 };
-    strncpy((char *)wifi_config.sta.ssid, STATION_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password, STATION_WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-
-    xTaskCreate(station_link_task, "station_link", 4096, NULL, 3, NULL);
-
-    ESP_LOGI(TAG, "station link: Wi-Fi configured for SSID '%s', dialing %s:%d",
-             STATION_WIFI_SSID, STATION_HOST_IP, (int)STATION_HOST_PORT);
-}
-
-#endif /* STATION_LINK_WIFI */
 
 /* PCF8523 real-time clock (Adalogger FeatherWing), on I2C. SDA/SCL are the
  * FeatherWing's own pins, wired to the reader's default I2C pair -- this
@@ -2072,12 +1673,11 @@ static void service_the_link(void)
              * COBS stream and never interpreted -- see link_frame.h's own
              * comment on this message type. Decoding it here, then handing
              * it to dispatch_station_frame(), is exactly what
-             * service_station_link()'s other two variants (the UART COBS
-             * loop, and STATION_LINK_WIFI's queue drain) already do with
-             * their own already-framed bytes: same frames, same dispatch,
-             * different transport underneath. A payload that fails to
-             * decode as a v1 link_frame_t is dropped, the same as either of
-             * those two transports would drop a corrupt block. */
+             * service_station_link()'s own UART COBS loop variant already
+             * does with its own already-framed bytes: same frames, same
+             * dispatch, different transport underneath. A payload that
+             * fails to decode as a v1 link_frame_t is dropped, the same as
+             * that other transport would drop a corrupt block. */
             link_frame_t station_frame;
             if (link_frame_decode(frame.payload, frame.payload_len, &station_frame)) {
                 dispatch_station_frame(&station_frame);
@@ -2102,42 +1702,6 @@ static void check_pending_capture_timeout(void)
     send_fault(STATION_FAULT_SERVO_STALLED, detail, (uint8_t)(sizeof(detail) - 1));
     ESP_LOGW(TAG, "FIRE sent but never confirmed: reporting FAULT");
 }
-
-#ifdef STATION_LINK_WIFI
-/* Checked once per loop pass, same "ask on every pass, act on true" shape as
- * check_release_liveness() below -- but faster and more specific: a channel
- * mismatch is detected the instant the radio settles on the wrong one,
- * rather than waiting for peer_liveness's own silence-based timeout to
- * notice the same underlying fault by a slower, less diagnostic route (see
- * STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH's own comment). Edge-
- * triggered, the same way check_release_liveness() only reports once per
- * drop: a channel that is wrong for an hour must not spam a FAULT every
- * loop pass, and a channel that comes back must not need another wrong
- * report to notice it recovered. */
-static bool trigger_link_channel_fault_reported = false;
-
-static void check_trigger_link_channel(void)
-{
-    uint8_t chan = station_wifi_home_channel;
-    if (chan == 0) {
-        return; /* no WIFI_EVENT_HOME_CHANNEL_CHANGE observed yet this boot */
-    }
-
-    if (chan != TRIGGER_LINK_CHANNEL) {
-        if (!trigger_link_channel_fault_reported) {
-            trigger_link_channel_fault_reported = true;
-            station_node_state_mark_fault(&node_state);
-            uint8_t detail[1] = { chan };
-            send_fault(STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH, detail, 1);
-            ESP_LOGE(TAG, "home channel is %u, trigger link needs %u (TRIGGER_LINK_CHANNEL): "
-                          "reporting FAULT -- fix the access point's channel",
-                     (unsigned)chan, (unsigned)TRIGGER_LINK_CHANNEL);
-        }
-    } else {
-        trigger_link_channel_fault_reported = false; /* allow a future mismatch to fault again */
-    }
-}
-#endif /* STATION_LINK_WIFI */
 
 /* Polled once per loop pass. A release that has stopped answering must not
  * keep receiving fires into the void, and must not keep being shown as
@@ -2295,11 +1859,11 @@ static void forward_disarm_to_release(void)
  * decoded only far enough to feed hello_announce_on_ack() -- see this
  * function's own STATION_MSG_ACK branch below and components/hello_announce
  * for why HELLO is the one uplink in this file that needs to know. Split
- * out of service_station_link() so both transports -- UART0's
- * own byte-at-a-time decode loop below, and STATION_LINK_WIFI's
- * queue-of-already-decoded-frames loop -- run the exact same dispatch:
- * "the same frames, the same COBS ... nothing above it changes" applies to
- * this switch too, not only to the wire codec. */
+ * out of service_station_link() so every transport -- UART0's own
+ * byte-at-a-time decode loop below, and the STATION_LINK_GATEWAY frame
+ * already decoded in service_the_link() above -- runs the exact same
+ * dispatch: "the same frames, the same COBS ... nothing above it changes"
+ * applies to this switch too, not only to the wire codec. */
 static void dispatch_station_frame(const link_frame_t *frame)
 {
     if (frame->node_id != NODE_ID && frame->node_id != LINK_BROADCAST_NODE_ID) {
@@ -2463,25 +2027,7 @@ static void dispatch_station_frame(const link_frame_t *frame)
     }
 }
 
-#ifdef STATION_LINK_WIFI
-/* Drains whatever the station has sent, with no wait, from the loop -- same
- * shape as service_the_link() above. station_link_task() below already did
- * the COBS decode (it owns the socket and the byte stream); this only ever
- * pulls already-framed bytes off station_rx_queue and hands each to
- * link_frame_decode() + dispatch_station_frame(), never touching the
- * socket itself. */
-static void service_station_link(void)
-{
-    station_rx_item_t item;
-    while (xQueueReceive(station_rx_queue, &item, 0) == pdTRUE) {
-        link_frame_t frame;
-        if (!link_frame_decode(item.buf, item.len, &frame)) {
-            continue;
-        }
-        dispatch_station_frame(&frame);
-    }
-}
-#elif defined(STATION_LINK_GATEWAY)
+#ifdef STATION_LINK_GATEWAY
 /* A no-op for this transport, deliberately: a LINK_MSG_STATION_DOWNLINK
  * frame is already decoded and dispatched inline, the moment
  * service_the_link() drains it off the trigger link's own shared rx_queue
@@ -2520,7 +2066,7 @@ static void service_station_link(void)
         dispatch_station_frame(&frame);
     }
 }
-#endif /* STATION_LINK_WIFI */
+#endif /* STATION_LINK_GATEWAY */
 
 /* Reader TXD into UART2 RX. Nothing is wired to the module's RXD: see the
  * wiring document. */
@@ -2999,19 +2545,16 @@ void reader_main(void)
      * for a while when this condition was split off from READER_DIAG to make
      * READER_KEEP_LOGS possible. Only a build that has neither -- the real
      * one, where UART0 carries the framed station link and nothing else --
-     * gets silenced. STATION_LINK_WIFI never puts the framed protocol on
-     * UART0 at all -- the console is free for the whole life of that build,
-     * bring-up diagnostics included, so it is exempted from the silence
-     * below the same way READER_KEEP_LOGS and READER_DIAG already are.
-     * STATION_LINK_GATEWAY gets the same exemption, for the same reason:
+     * gets silenced. STATION_LINK_GATEWAY is exempted from the silence
+     * below, the same way READER_KEEP_LOGS and READER_DIAG already are:
      * this build's own station traffic never touches UART0 either -- it
      * rides ESP-NOW to apps/gateway/main.c instead (send_station_frame()'s
      * own STATION_LINK_GATEWAY branch), and it is that OTHER board's UART0,
      * not this one's, that must stay free of console output. */
-#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG) && !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
+#if !defined(READER_KEEP_LOGS) && !defined(READER_DIAG) && !defined(STATION_LINK_GATEWAY)
     esp_log_set_vprintf(silence_console_logging);
 #endif
-#if !defined(READER_DIAG) && !defined(STATION_LINK_WIFI) && !defined(STATION_LINK_GATEWAY)
+#if !defined(READER_DIAG) && !defined(STATION_LINK_GATEWAY)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
@@ -3068,11 +2611,24 @@ void reader_main(void)
     rtc_i2c_init();
     sd_card_init();
 
-#if defined(STATION_LINK_WIFI) && !defined(READER_DIAG)
-    ESP_ERROR_CHECK(trigger_link_init(NODE_ID, station_wifi_create_netif));
-#else
+    /* Always NULL: the STA-association netif hook this call used to pass
+     * conditionally (station_wifi_create_netif(), removed with the Wi-Fi
+     * station-link build) no longer exists in this file -- every remaining
+     * build only ever needs ESP-NOW, and trigger_link_init() itself is what
+     * already brings up esp_wifi/esp_netif/esp_event (see this file's own
+     * header comment). See trigger_link.h's own before_wifi_init comment
+     * for exactly which ESP-IDF ordering window that hook exists to
+     * satisfy -- worth restating here, since the code that window used to
+     * protect is gone but the lesson from it should not be: calling
+     * esp_netif_create_default_wifi_sta() after esp_wifi_start() lets
+     * association and even DHCP run (a recoverable ESP_LOGE), but silently
+     * skips the handler that wires up the netif's lwIP side, so the first
+     * received frame calls through a NULL lwip_input_fn -- reproduced on
+     * real hardware as Guru Meditation Error, InstrFetchProhibited,
+     * PC 0x00000000 (esp_netif_receive(), esp_netif_lwip.c:1463, called
+     * from wifi_netif.c's wifi_sta_receive()). Keep that failure shape in
+     * mind if a netif-based transport is ever added back here. */
     ESP_ERROR_CHECK(trigger_link_init(NODE_ID, NULL));
-#endif
     /* NVS is only guaranteed initialised after trigger_link_init() above
      * (its own nvs_flash_init() call) -- restoring the target list any
      * earlier would read from a partition that may not have been brought
@@ -3085,13 +2641,6 @@ void reader_main(void)
 #endif
 #ifdef STATION_LINK_GATEWAY
     discover_gateway();
-#endif
-
-#if defined(STATION_LINK_WIFI) && !defined(READER_DIAG)
-    /* After trigger_link_init(), never before: that call is what already
-     * brought up esp_wifi/esp_netif/esp_event and set WIFI_MODE_STA -- see
-     * this function's own header comment on station_wifi_init(). */
-    station_wifi_init();
 #endif
 
     rfid_frame_parser_t parser;
@@ -3143,9 +2692,6 @@ void reader_main(void)
         if (hello_announce_first_attempt_sent(&hello)) {
             maybe_send_heartbeat();
         }
-#endif
-#ifdef STATION_LINK_WIFI
-        check_trigger_link_channel();
 #endif
 #ifdef READER_LOCAL_SERVO
         /* This board's own arm/fire cycle: ticked, swept and reported once

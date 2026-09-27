@@ -142,27 +142,32 @@
  * a value, never renumber one already sent by a fielded node. */
 #define STATION_FAULT_TARGET_LIST_TOO_LARGE   6
 
-/* An eighth cause, added alongside the Wi-Fi station link
+/* An eighth cause, added alongside a since-removed Wi-Fi station link
  * (apps/reader/main.c's STATION_LINK_WIFI build): the reader's own ESP-NOW
- * trigger link and its Wi-Fi station-link association share one radio, and
- * ESP-NOW rides whatever channel the radio is currently on (esp_now.h's own
- * esp_now_peer_info_t::channel doc: "If the value is 0, use the current
- * channel"). Once the reader associates with an access point, that channel
- * is the AP's, not this node's to choose -- ESP-IDF's own "Home Channel"
- * rule (api-guides/wifi-driver/overview.rst) makes the station's channel
- * win outright. The release board never joins Wi-Fi, so its own ESP-NOW
- * radio sits wherever components/trigger_link explicitly pinned it
- * (TRIGGER_LINK_CHANNEL) and never moves again. If the AP is not fixed to
- * that same channel -- or changes to a different one later, which
- * WIFI_EVENT_HOME_CHANNEL_CHANGE reports but does not prevent -- the two
- * boards end up transmitting ESP-NOW on different channels, and the espnow
- * docs are explicit that this is one of the ways a send silently never
- * arrives ("the channels of the devices are not the same"), not something
- * that returns an error either side can see on its own. Reported the
- * instant apps/reader/main.c's Wi-Fi event handler sees a home channel that
- * does not match TRIGGER_LINK_CHANNEL, rather than waiting for
- * peer_liveness's own silence-based timeout to notice the same fault by a
- * slower, less specific route. */
+ * trigger link and that build's Wi-Fi station-link association shared one
+ * radio, and ESP-NOW rides whatever channel the radio is currently on
+ * (esp_now.h's own esp_now_peer_info_t::channel doc: "If the value is 0, use
+ * the current channel"). Once the reader associated with an access point,
+ * that channel became the AP's, not this node's to choose -- ESP-IDF's own
+ * "Home Channel" rule (api-guides/wifi-driver/overview.rst) makes the
+ * station's channel win outright. The release board never joined Wi-Fi, so
+ * its own ESP-NOW radio sat wherever components/trigger_link explicitly
+ * pinned it (TRIGGER_LINK_CHANNEL) and never moved again. If the AP was not
+ * fixed to that same channel -- or changed to a different one later, which
+ * WIFI_EVENT_HOME_CHANNEL_CHANGE reported but did not prevent -- the two
+ * boards would end up transmitting ESP-NOW on different channels, and the
+ * espnow docs are explicit that this is one of the ways a send silently
+ * never arrives ("the channels of the devices are not the same"), not
+ * something that returns an error either side can see on its own.
+ *
+ * The operator ruled Wi-Fi out entirely as this project's transport (an
+ * ESP32 that associates with an AP has exactly this channel dragged away,
+ * and the Fusagasugá site's Starlink network controls neither the channel
+ * nor its stability) -- STATION_LINK_WIFI, its event handler, and the
+ * runtime check that reported this fault are gone from apps/reader/main.c.
+ * Nothing in this firmware sends this code today. Kept here, not
+ * renumbered, so a fielded node's or the station's own decode table never
+ * has to shift a value already on the wire around a removal. */
 #define STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH 7
 
 /* An ARM whose expires_epoch has already passed, refused rather than obeyed.

@@ -5,19 +5,22 @@
  *   reader  <--ESP-NOW-->  release        (the trigger link, untouched)
  *   reader  <--ESP-NOW-->  gateway  <--USB serial-->  the station
  *
- * Why this board exists rather than reusing STATION_LINK_WIFI:
+ * Why this board exists rather than a Wi-Fi/TCP station link:
  * docs/protocol/messages.md's own two-link table already names the station
  * link's bench transport as "ESP-NOW on the bench, LoRa in the field" -- a
- * gateway is that transport, not a workaround for one that was missing. The
- * Wi-Fi build it sits alongside forces the reader to ASSOCIATE with an
- * access point, and once associated, the Wi-Fi driver's own "Home Channel"
- * rule hands that radio's channel to the AP -- which drags the reader's own
- * ESP-NOW channel with it (trigger_link.h's own header comment has the
- * full argument) and can silently strand the release the moment the AP
- * picks, or changes to, a channel other than TRIGGER_LINK_CHANNEL. If no
- * board ever associates with an AP, nothing can move channels. This board,
- * and apps/reader/main.c's own STATION_LINK_GATEWAY build, are how a reader
- * reaches the station without ever associating with anything.
+ * gateway is that transport, not a workaround for one that was missing. A
+ * Wi-Fi station-link build (STATION_LINK_WIFI, removed once the operator
+ * ruled Wi-Fi out as this project's transport) forced the reader to
+ * ASSOCIATE with an access point, and once associated, the Wi-Fi driver's
+ * own "Home Channel" rule hands that radio's channel to the AP -- which
+ * drags the reader's own ESP-NOW channel with it (trigger_link.h's own
+ * header comment has the full argument) and can silently strand the
+ * release the moment the AP picks, or changes to, a channel other than
+ * TRIGGER_LINK_CHANNEL. If no board ever associates with an AP, nothing can
+ * move channels. This board, and apps/reader/main.c's own
+ * STATION_LINK_GATEWAY build, are how a reader reaches the station without
+ * ever associating with anything -- the permanent architecture, not an
+ * alternative to a Wi-Fi build that no longer exists in this repository.
  *
  * ---- Three hard requirements, and how this file keeps each one ------------
  *

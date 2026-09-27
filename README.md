@@ -74,7 +74,7 @@ The shared logic lives in `components/`, which ESP-IDF picks up automatically. T
 host-tested with `pio test -e native`. Read the directory for the current list rather than trusting a
 copy here — the copy that used to sit in this section named `trap_servo/` and `station_link/`, neither
 of which ever existed under those names. The servo path is `servo_pwm` + `trap_cycle` + `local_trap`,
-and the station link is `station_proto` + `station_link_state` + `gateway_route` + `cobs`.
+and the station link is `station_proto` + `gateway_route` + `cobs`.
 
 How one repository produces several binaries was settled, not left open: one project selecting its
 app at build time. The alternative — one PlatformIO project per app sharing `EXTRA_COMPONENT_DIRS` —

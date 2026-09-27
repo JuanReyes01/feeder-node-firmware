@@ -179,21 +179,36 @@
  * has to shift a value already on the wire around a removal. */
 #define STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH 7
 
-/* An ARM whose expires_epoch has already passed, refused rather than obeyed.
- * Measured on the bench 2026-09-27: an ARM issued at 10:26 was applied at
- * 10:52 -- the node was unreachable in between, the station kept retrying, and
- * the trap armed itself half an hour after the operator had walked away. The
- * station has always put a real expiry on ARM (command_sender.py); this node
- * decoded it and ignored it. */
+/* Reserved, no longer emitted (2026-09-27): used to mean an ARM whose
+ * expires_epoch had already passed, refused rather than obeyed. Measured on
+ * the bench 2026-09-27: an ARM issued at 10:26 was applied at 10:52 -- the
+ * node was unreachable in between, the station kept retrying, and the trap
+ * armed itself half an hour after the operator had walked away. That refusal
+ * path is gone: ARM and DISARM are position commands now, not state
+ * transitions this node may refuse, and a position command is always obeyed
+ * -- see apps/reader/main.c's own header comment for why (this firmware
+ * cannot observe where the arm physically is, so a state machine that
+ * refuses a command from memory rather than measurement was inviting a bug,
+ * not preventing one). local_trap_arm_expiry_verdict() and the switch that
+ * called it are removed from apps/reader/main.c; expires_epoch is still
+ * decoded off the wire (station_arm_t is unchanged) but nothing reads it
+ * anymore. Not renumbered, same reasoning as
+ * STATION_FAULT_TRIGGER_LINK_CHANNEL_MISMATCH (7) above: this is a value a
+ * fielded node may already have sent, and reusing 8 for something else would
+ * let an old FAULT in a log be misread as new. */
 #define STATION_FAULT_ARM_EXPIRED             8
 
-/* An ARM with an expiry the node could not judge, because its own clock is
- * not trusted -- obeyed anyway, and reported so the gap is visible instead of
- * silent. Deliberately NOT in the station's FAULT_CODE_REFUSES map: the
- * command was applied, so cancelling it would be a second lie. A trap that
- * cannot be armed until its clock syncs would be worse than one that obeys a
- * possibly-stale arm, since arming still needs a person to place the cord and
- * the station already renders that nothing verified the mechanism. */
+/* Reserved, no longer emitted (2026-09-27): used to mean an ARM with an
+ * expiry the node could not judge, because its own clock was not trusted --
+ * obeyed anyway, and reported so the gap was visible instead of silent. Went
+ * away for the same reason STATION_FAULT_ARM_EXPIRED (8) did: there is no
+ * expiry verdict left to be unable to judge, since ARM is no longer judged at
+ * all. This code was also the only thing that made this node's unset clock
+ * visible on the operator's page (it fired whenever clock_trusted was false,
+ * which an unset RTC always is) -- that visibility is gone along with it, and
+ * the clock itself is still unset and still needs fixing; see
+ * apps/reader/main.c's own header comment. Not renumbered, same reasoning as
+ * (7) and (8) above. */
 #define STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE 9
 
 /* ---- Uplink: HELLO (0x01) -------------------------------------------------
@@ -363,7 +378,18 @@ size_t station_encode_reads(const station_reads_t *batch, uint8_t *out, size_t o
 
 /* ---- Downlink: ARM (0x81) / DISARM (0x82) --------------------------------
  * ARM's payload, messages.md: expires_epoch(4), little endian, "0 = until
- * disarmed". DISARM carries no payload at all ("--" in messages.md). */
+ * disarmed". DISARM carries no payload at all ("--" in messages.md).
+ *
+ * expires_epoch is decoded here but ignored by this node as of 2026-09-27:
+ * ARM is a position command, not a state transition this node may refuse,
+ * and a position command is always obeyed -- see apps/reader/main.c's own
+ * header comment. This node used to judge expires_epoch against its own
+ * clock (local_trap_arm_expiry_verdict(), components/local_trap, removed)
+ * and could refuse a stale ARM or obey-and-flag one it could not judge; see
+ * STATION_FAULT_ARM_EXPIRED (8) and STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE
+ * (9)'s own comments above for why those codes stay reserved rather than
+ * disappearing. The field itself is unchanged on the wire only because the
+ * station still sends it -- nothing here reads it anymore. */
 typedef struct {
     uint32_t expires_epoch;
 } station_arm_t;

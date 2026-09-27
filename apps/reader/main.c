@@ -1917,13 +1917,20 @@ static void dispatch_station_frame(const link_frame_t *frame)
     if (frame->msg_type == STATION_MSG_ARM) {
         station_arm_t arm;
         if (station_decode_arm(frame->payload, frame->payload_len, &arm)) {
-            /* expires_epoch is honoured in the single-board build below and
-             * moot in the two-board one, where ARM arms nothing remotely
-             * regardless. It stopped being future work the moment arming
-             * became a downlink: measured on the bench 2026-09-27, an ARM
-             * issued at 10:26 was applied at 10:52 -- the node was
-             * unreachable in between, the station kept retrying, and the trap
-             * armed itself half an hour after the operator walked away. */
+            /* expires_epoch is decoded and then ignored, in both builds: ARM
+             * is a position command now, not a state transition this node may
+             * refuse, and a position command is always obeyed -- see this
+             * file's own header comment for the open-loop reasoning (no
+             * feedback path exists to justify a node holding an opinion about
+             * whether it is armed). This node used to judge expires_epoch
+             * against its own clock (local_trap_arm_expiry_verdict(), removed
+             * 2026-09-27) and could refuse a stale ARM
+             * (STATION_FAULT_ARM_EXPIRED) or obey-and-flag one it could not
+             * judge (STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE, see both codes'
+             * own comments in station_proto.h) -- neither can happen anymore.
+             * expires_epoch stays on the wire (station_arm_t is unchanged)
+             * only because the station still sends it; nothing here reads
+             * it. */
             (void)arm;
 #ifdef READER_LOCAL_SERVO
             /* This board's own servo IS the mechanism now: ARM starts the
@@ -1935,38 +1942,11 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * station_node_state_arm() (GUARDED, refuses while FIRED --
              * exactly right for the two-board build below, exactly wrong
              * here: that guard exists to require a person at the trap, and
-             * here the "person" is this call itself). */
-            /* current_epoch() answers both halves at once: the time, and
-             * whether this node has any business trusting it. The verdict
-             * itself is host-tested in components/local_trap. */
-            uint32_t now_epoch = 0;
-            const bool clock_trusted = current_epoch(&now_epoch);
-            switch (local_trap_arm_expiry_verdict(arm.expires_epoch, now_epoch,
-                                                  clock_trusted)) {
-            case LOCAL_TRAP_ARM_REFUSE_EXPIRED:
-                /* The operator asked for this long enough ago that it is no
-                 * longer what they want. Refusing is the whole point: a trap
-                 * must not arm itself with nobody there. */
-                send_fault(STATION_FAULT_ARM_EXPIRED, NULL, 0);
-                ESP_LOGW(TAG, "ARM downlink refused: expired at %u, now %u",
-                         (unsigned)arm.expires_epoch, (unsigned)now_epoch);
-                break;
-            case LOCAL_TRAP_ARM_ACCEPT_UNVERIFIED:
-                /* Obeyed, because a trap that cannot arm until its clock
-                 * syncs is a trap that cannot be used -- and reported, so
-                 * that choice is visible rather than silent. */
-                send_fault(STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE, NULL, 0);
-                ESP_LOGW(TAG, "ARM downlink: clock untrusted, obeying an "
-                              "expiry this node cannot judge");
-                apply_local_trap_arm();
-                break;
-            case LOCAL_TRAP_ARM_ACCEPT:
-            default:
-                apply_local_trap_arm();
-                ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
-                         (int)trap_cycle_state(&local_cycle));
-                break;
-            }
+             * here the "person" is this call itself). Always obeyed: there is
+             * no acceptance verdict left to switch on. */
+            apply_local_trap_arm();
+            ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
+                     (int)trap_cycle_state(&local_cycle));
 #else
             /* ARM can no longer arm anything: see this file's own
              * header comment -- the servo only winds because a person

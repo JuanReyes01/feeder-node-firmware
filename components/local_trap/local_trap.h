@@ -159,10 +159,29 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
  * mechanism that does not latch over-centre would need ARMED added back to
  * the always-driven case above, or it will not actually hold anything.
  *
- * `ms_since_angle_change` is the caller's own clock; this function keeps
- * none, like every other pure component here. */
+ * `ms_since_command`: ARM and DISARM are position commands now, always
+ * obeyed (see this file's own header comment and apps/reader/main.c's) --
+ * so a received command must (re)start this drive window unconditionally,
+ * whether or not the commanded angle turns out to differ from the one this
+ * firmware already believes is current. Without this, a command that lands
+ * on a believed-current angle changes nothing this function can see: no
+ * angle change, no restarted window, no drive. That is exactly the bench
+ * fault behind this parameter: on 2026-09-27 the arm was physically at ~50
+ * degrees while this firmware believed it was already at 70, and no ARM or
+ * DISARM could move it anywhere, because the angle "had not changed". A
+ * command arriving while the servo is already being driven for some other
+ * reason (mid-ARMING, or still inside the angle-change window) changes
+ * nothing observable -- the window was already open -- which is why this is
+ * an OR against ms_since_angle_change, not a replacement for it: FIRE-driven
+ * transitions (no ARM/DISARM involved at all) still need ms_since_angle_
+ * change on its own.
+ *
+ * `ms_since_angle_change` and `ms_since_command` are both the caller's own
+ * clocks; this function keeps neither, like every other pure component
+ * here. */
 bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
-                                       uint32_t ms_since_angle_change);
+                                       uint32_t ms_since_angle_change,
+                                       uint32_t ms_since_command);
 
 bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
                                                     bool peer_alive);

@@ -438,6 +438,17 @@ static trap_cycle_t local_cycle;
 static int last_servo_angle = -1;
 static int64_t last_servo_move_us;
 static bool servo_driven;
+/* When the last ARM/DISARM was actually applied to local_cycle -- the same
+ * "caller owns the clock, component owns the decision" split as
+ * last_servo_move_us above, feeding local_trap_servo_should_be_driven()'s
+ * own ms_since_command parameter (components/local_trap): a command must
+ * restart the drive window even on an angle this firmware already believes
+ * is current, which an angle-change clock alone can never see. Zero-
+ * initialised like last_servo_move_us -- both clocks read "just happened"
+ * for the same few seconds after boot, which is fine: an untouched trap
+ * holding its own boot-restored position for one settle window is no
+ * different from any other freshly-asserted position. */
+static int64_t last_command_us;
 
 /* NVS: one namespace, two keys -- local_cycle's own (state, angle), the pair
  * local_trap_restore_boot_state() (components/local_trap, host-tested)
@@ -511,6 +522,10 @@ static void apply_local_trap_arm(void)
     trap_cycle_state_t before = trap_cycle_state(&local_cycle);
     local_trap_on_arm(&local_cycle);
     persist_trap_state_if_changed(before);
+    /* A command arrived -- restarts the servo drive window regardless of
+     * whether the angle above actually moved (local_trap_servo_should_be_
+     * driven()'s own ms_since_command). */
+    last_command_us = esp_timer_get_time();
 }
 
 /* local_trap_on_disarm(), plus the same persist-on-change. Returns the
@@ -520,6 +535,7 @@ static trap_cycle_disarm_result_t apply_local_trap_disarm(void)
     trap_cycle_state_t before = trap_cycle_state(&local_cycle);
     trap_cycle_disarm_result_t result = local_trap_on_disarm(&local_cycle);
     persist_trap_state_if_changed(before);
+    last_command_us = esp_timer_get_time();
     return result;
 }
 
@@ -2768,13 +2784,19 @@ void reader_main(void)
             persist_trap_state_if_changed(before_tick);
         }
 
-        /* Drive the servo only while it is moving or holding. Writing an
-         * angle every pass regardless -- which is what this did first --
-         * leaves a disarmed servo hunting a position it cannot quite reach:
-         * it buzzes, it heats, and it draws current with nothing to hold.
-         * Reported on the bench 2026-09-26 ("el desarme deja sonando el
-         * servo"). The decision itself is host-tested in components/local_trap;
-         * all this does is keep the clock. */
+        /* Drive the servo only while it is moving, holding, or was just
+         * commanded. Writing an angle every pass regardless -- which is what
+         * this did first -- leaves a disarmed servo hunting a position it
+         * cannot quite reach: it buzzes, it heats, and it draws current with
+         * nothing to hold. Reported on the bench 2026-09-26 ("el desarme
+         * deja sonando el servo"). The decision itself is host-tested in
+         * components/local_trap; all this does is keep the two clocks it
+         * needs -- one for the angle actually changing (FIRE-driven
+         * transitions included), one for a command having arrived at all
+         * (ARM/DISARM, whether or not the angle above turns out to differ
+         * from what this firmware already believed -- see local_trap_servo_
+         * should_be_driven()'s own ms_since_command comment for the bench
+         * fault this exists to fix). */
         const int servo_angle_now = trap_cycle_angle(&local_cycle);
         const int64_t now_us = esp_timer_get_time();
         if (servo_angle_now != last_servo_angle) {
@@ -2783,7 +2805,8 @@ void reader_main(void)
         }
         if (local_trap_servo_should_be_driven(
                 trap_cycle_state(&local_cycle),
-                (uint32_t)((now_us - last_servo_move_us) / 1000))) {
+                (uint32_t)((now_us - last_servo_move_us) / 1000),
+                (uint32_t)((now_us - last_command_us) / 1000))) {
             /* Logged only on the IDLE/ARMED/FIRED -> driven edge, never per
              * loop pass (this runs every 50 ms; servo_driven already latches
              * true for as long as the drive holds, so this is a real

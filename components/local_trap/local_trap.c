@@ -99,11 +99,18 @@ local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
 }
 
 bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
-                                       uint32_t ms_since_angle_change)
+                                       uint32_t ms_since_angle_change,
+                                       uint32_t ms_since_command)
 {
     if (state == TRAP_CYCLE_ARMING) {
         /* Still travelling towards the wall. Nothing to hold yet, so this
          * always needs power. */
+        return true;
+    }
+    /* A just-arrived ARM/DISARM restarts the window on its own, regardless
+     * of whether the angle moved -- see this function's own doc comment for
+     * why an unchanged angle must not be able to swallow a command. */
+    if (ms_since_command < LOCAL_TRAP_SETTLE_MS) {
         return true;
     }
     /* IDLE, ARMED, or FIRED: nothing needs sustained power to hold. The

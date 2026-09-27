@@ -166,13 +166,20 @@ static void test_release_liveness_never_faults_in_the_single_board_configuration
         /* has_remote_release */ false, /* paired */ true, /* peer_alive */ false));
 }
 
+/* NO_RECENT_COMMAND: "not because a command just arrived" -- past the settle
+ * window on its own, so it never independently satisfies the driven
+ * predicate. Every test below that is not itself about command arrival uses
+ * this, so ms_since_angle_change alone is what each of them is actually
+ * exercising. */
+#define NO_RECENT_COMMAND 99999u
+
 /* Kill: return true unconditionally (the bug as shipped -- an angle written
  * every pass forever), or drop ARMED from the driven set (the trap would go
  * limp while holding, which is firing). */
 static void test_a_moving_arm_is_driven(void)
 {
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 0));
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 0, NO_RECENT_COMMAND));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999, NO_RECENT_COMMAND));
 }
 
 /* Kill: return true unconditionally for ARMED regardless of
@@ -184,9 +191,9 @@ static void test_a_moving_arm_is_driven(void)
  * as IDLE/FIRED. Confirmed live below. */
 static void test_an_armed_trap_is_driven_only_during_the_settle_window(void)
 {
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 0, NO_RECENT_COMMAND));
     TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED,
-                                                       LOCAL_TRAP_SETTLE_MS - 1));
+                                                       LOCAL_TRAP_SETTLE_MS - 1, NO_RECENT_COMMAND));
 }
 
 /* This is the whole point of the change: cutting the sustained ARMED drive is
@@ -195,8 +202,8 @@ static void test_an_armed_trap_is_driven_only_during_the_settle_window(void)
 static void test_an_armed_trap_is_released_once_settled(void)
 {
     TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED,
-                                                        LOCAL_TRAP_SETTLE_MS));
-    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999));
+                                                        LOCAL_TRAP_SETTLE_MS, NO_RECENT_COMMAND));
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999, NO_RECENT_COMMAND));
 }
 
 /* Kill: folding ARMING into the same "settle then release" bucket as ARMED
@@ -207,24 +214,63 @@ static void test_an_armed_trap_is_released_once_settled(void)
 static void test_arming_is_still_driven_past_the_settle_window(void)
 {
     TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING,
-                                                        LOCAL_TRAP_SETTLE_MS));
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999));
+                                                        LOCAL_TRAP_SETTLE_MS, NO_RECENT_COMMAND));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999, NO_RECENT_COMMAND));
 }
 
 static void test_a_disarmed_arm_is_driven_only_long_enough_to_arrive(void)
 {
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 0, NO_RECENT_COMMAND));
     TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE,
-                                                       LOCAL_TRAP_SETTLE_MS - 1));
+                                                       LOCAL_TRAP_SETTLE_MS - 1, NO_RECENT_COMMAND));
     TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE,
-                                                        LOCAL_TRAP_SETTLE_MS));
+                                                        LOCAL_TRAP_SETTLE_MS, NO_RECENT_COMMAND));
 }
 
 static void test_a_fired_arm_also_stops_being_driven(void)
 {
     /* FIRED holds nothing either: the net is already released. */
-    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED, 0, NO_RECENT_COMMAND));
     TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED,
+                                                        LOCAL_TRAP_SETTLE_MS, NO_RECENT_COMMAND));
+}
+
+/* ---- local_trap_servo_should_be_driven: the command drive window ---------
+ * The crux of this task, with a live bench fault behind it: on the bench
+ * 2026-09-27 the arm was physically at ~50 degrees while this firmware
+ * believed it was already at 70 (the commanded angle an ARM/DISARM would
+ * have sent), so the angle "did not change" and the servo was never driven
+ * -- no command could move it anywhere. A received ARM or DISARM must
+ * restart the drive window even when the commanded angle is one this
+ * firmware already believes is current.
+ *
+ * Kill: deciding from state and ms_since_angle_change alone (dropping
+ * ms_since_command from the OR entirely) makes every TRUE assertion below
+ * fail -- confirmed live below. */
+static void test_a_just_arrived_command_drives_the_servo_even_with_an_unchanged_angle(void)
+{
+    /* Angle-side alone, long past its own window: nothing here drives on
+     * its own. */
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 99999, NO_RECENT_COMMAND));
+
+    /* Identical angle-side inputs, but a command just arrived (ms_since_
+     * command == 0): driven anyway, in every state that is not already
+     * unconditionally driven by ARMING. This is the unchanged-angle case,
+     * tested explicitly: ms_since_angle_change stays 99999 (unchanged)
+     * across every assertion below. */
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 99999, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED, 99999, 0));
+}
+
+/* The command window is a window, not a permanent override: once it too has
+ * elapsed, a command that changed nothing stops being driven, same as an
+ * angle change would. */
+static void test_the_command_drive_window_also_releases_once_settled(void)
+{
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 99999,
+                                                       LOCAL_TRAP_SETTLE_MS - 1));
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 99999,
                                                         LOCAL_TRAP_SETTLE_MS));
 }
 
@@ -395,6 +441,8 @@ int main(void)
     RUN_TEST(test_arming_is_still_driven_past_the_settle_window);
     RUN_TEST(test_a_disarmed_arm_is_driven_only_long_enough_to_arrive);
     RUN_TEST(test_a_fired_arm_also_stops_being_driven);
+    RUN_TEST(test_a_just_arrived_command_drives_the_servo_even_with_an_unchanged_angle);
+    RUN_TEST(test_the_command_drive_window_also_releases_once_settled);
     RUN_TEST(test_on_arm_from_idle_starts_arming);
     RUN_TEST(test_on_arm_from_fired_is_accepted_and_starts_arming_again);
     RUN_TEST(test_on_disarm_while_armed_releases_to_idle);

@@ -130,6 +130,7 @@
 #include "freertos/task.h"
 
 #include "nvs.h"
+#include "nvs_flash.h"
 
 #include "cobs.h"
 #include "hello_announce.h"
@@ -480,6 +481,183 @@ static trap_cycle_t local_cycle;
 static int last_servo_angle = -1;
 static int64_t last_servo_move_us;
 static bool servo_driven;
+
+/* NVS: one namespace, two keys -- local_cycle's own (state, angle), the pair
+ * local_trap_restore_boot_state() (components/local_trap, host-tested)
+ * decides what to do with on the next boot. Its own namespace, distinct from
+ * TARGETS_NVS_NAMESPACE and BOOT_COUNT_NVS_NAMESPACE above, for the same
+ * "nothing else reads or writes this" reasoning those comments give.
+ *
+ * Reboots are frequent on this bench (the operator disconnects the cell
+ * between tests) -- without this, trap_cycle_init() always yields IDLE at
+ * TRAP_CYCLE_ANGLE_REST regardless of what local_cycle held before, the app
+ * parks the servo there, and an ARMED trap's own arm physically moves on
+ * every reboot: the trap releases, in silence, even though the mechanism's
+ * own latch (local_trap_servo_should_be_driven()'s own comment) would
+ * otherwise have held it completely untouched. */
+#define TRAP_STATE_NVS_NAMESPACE "trapstate"
+#define TRAP_STATE_NVS_KEY_STATE "state"
+#define TRAP_STATE_NVS_KEY_ANGLE "angle"
+
+/* Persists local_cycle's own (state, angle) -- call only when the state has
+ * actually changed (every call site below compares trap_cycle_state() from
+ * before its own mutating call to after), never per tick: an ARMING sweep
+ * changes `angle` every TRAP_CYCLE_TICK_MS and would otherwise wear the part
+ * for no reason. NVS wear is not a concern for the handful of real state
+ * changes a day this trap sees; it would be for ~70 writes per arming sweep.
+ * Failure is logged, not fatal -- the same "still correct in RAM this
+ * session" reasoning persist_targets_after_set_targets() above already
+ * documents. */
+static void persist_trap_state(trap_cycle_state_t state, int angle)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(TRAP_STATE_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "trap state: NVS open for write failed (%s), state change not persisted",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    err = nvs_set_u8(handle, TRAP_STATE_NVS_KEY_STATE, (uint8_t)state);
+    if (err == ESP_OK) {
+        err = nvs_set_i32(handle, TRAP_STATE_NVS_KEY_ANGLE, (int32_t)angle);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "trap state: NVS write failed (%s) -- state %d is applied in RAM but not yet durable",
+                 esp_err_to_name(err), (int)state);
+    }
+}
+
+/* Persists only if trap_cycle_state() actually differs from `before` --
+ * every mutating call site below captures that before calling into
+ * trap_cycle/local_trap, then calls this. Centralised so "persist on every
+ * state change, and only a state change" is one rule, not four separate,
+ * possibly-drifting copies of it. */
+static void persist_trap_state_if_changed(trap_cycle_state_t before)
+{
+    if (trap_cycle_state(&local_cycle) != before) {
+        persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
+    }
+}
+
+/* local_trap_on_arm(), plus the persist-on-change this file's own header
+ * comment on TRAP_STATE_NVS_NAMESPACE requires. The only door
+ * dispatch_station_frame()'s ARM handling below calls -- see local_trap.h's
+ * own header comment for why local_trap_on_arm() is the right door and
+ * station_node_state_arm() is not. */
+static void apply_local_trap_arm(void)
+{
+    trap_cycle_state_t before = trap_cycle_state(&local_cycle);
+    local_trap_on_arm(&local_cycle);
+    persist_trap_state_if_changed(before);
+}
+
+/* local_trap_on_disarm(), plus the same persist-on-change. Returns the
+ * disarm result so the caller can still log it, same as before. */
+static trap_cycle_disarm_result_t apply_local_trap_disarm(void)
+{
+    trap_cycle_state_t before = trap_cycle_state(&local_cycle);
+    trap_cycle_disarm_result_t result = local_trap_on_disarm(&local_cycle);
+    persist_trap_state_if_changed(before);
+    return result;
+}
+
+/* NVS is not otherwise brought up until trigger_link_init() much later in
+ * reader_main() (see restore_targets_from_nvs()'s own comment on that
+ * ordering) -- too late for this build: the restored (state, angle) must be
+ * in local_cycle BEFORE servo_init() parks the servo, which itself runs
+ * before the startup pin scan (scan_for_the_transmitter()'s own comment on
+ * why that order is load-bearing). This mirrors trigger_link_init()'s own
+ * nvs_flash_init()/nvs_flash_erase() recovery exactly
+ * (components/trigger_link/trigger_link.c) -- nvs_flash_init() is safe to
+ * call twice; the genuine first-time set-up (a fresh part, or one left in a
+ * state an old NVS version cannot read) only ever needs doing once, and this
+ * simply may be the first call to reach it instead of trigger_link_init(). */
+static void nvs_flash_init_for_trap_restore(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+}
+
+/* Reads whatever this board persisted before its last reboot, if anything,
+ * and decides -- via the host-tested local_trap_restore_boot_state() -- what
+ * local_cycle should boot into. Called once, here, BEFORE servo_init() parks
+ * the servo: the whole point is that the park uses the restored angle, not
+ * always TRAP_CYCLE_ANGLE_REST. See nvs_flash_init_for_trap_restore()'s own
+ * comment for why NVS has to be brought up here rather than waiting for
+ * trigger_link_init().
+ *
+ * A missing or unreadable entry (ESP_ERR_NVS_NOT_FOUND on a fresh part, or
+ * either nvs_get call failing) is folded into "nothing to restore" -- the
+ * same honest fallback restore_targets_from_nvs() already uses, and the
+ * conservative default local_trap_restore_boot_state() itself falls back to
+ * for anything it cannot trust. */
+static void restore_trap_state_from_nvs(void)
+{
+    trap_cycle_init(&local_cycle); /* baseline, in case nothing below overrides it */
+
+    nvs_handle_t handle;
+    esp_err_t open_err = nvs_open(TRAP_STATE_NVS_NAMESPACE, NVS_READONLY, &handle);
+
+    bool have_persisted = false;
+    uint8_t stored_state = 0;
+    int32_t stored_angle = 0;
+
+    if (open_err == ESP_OK) {
+        esp_err_t state_err = nvs_get_u8(handle, TRAP_STATE_NVS_KEY_STATE, &stored_state);
+        esp_err_t angle_err = nvs_get_i32(handle, TRAP_STATE_NVS_KEY_ANGLE, &stored_angle);
+        nvs_close(handle);
+        have_persisted = (state_err == ESP_OK && angle_err == ESP_OK);
+        if (!have_persisted) {
+            ESP_LOGI(TAG, "trap state: NVS read failed (state %s, angle %s), starting IDLE at rest",
+                     esp_err_to_name(state_err), esp_err_to_name(angle_err));
+        }
+    } else {
+        ESP_LOGI(TAG, "trap state: no NVS entry yet (%s), starting IDLE at rest",
+                 esp_err_to_name(open_err));
+    }
+
+    local_trap_boot_state_t boot = local_trap_restore_boot_state(
+        have_persisted, (trap_cycle_state_t)stored_state, (int)stored_angle);
+
+    local_cycle.state = boot.state;
+    local_cycle.angle = boot.angle;
+
+    /* "state is reported, never assumed" is this project's own rule
+     * (docs/protocol/messages.md) -- a restored ARMED is the one exception
+     * this has to make, and it must never look identical to an observed one
+     * on this console. Distinct log line per local_trap_boot_origin_t,
+     * matching the voice restore_targets_from_nvs() already uses ("restored
+     * ... from NVS"). Deliberately NOT reflected onto the wire: no new STATE
+     * field, no new message -- see this function's own call site in
+     * reader_main() for the follow-up this leaves open. */
+    switch (boot.origin) {
+    case LOCAL_TRAP_BOOT_RESTORED_ARMED:
+        ESP_LOGW(TAG, "trap: restored ARMED at angle %d from NVS -- NOT observed this boot; "
+                      "if the arm was moved by hand while this board was off, this is wrong",
+                 boot.angle);
+        break;
+    case LOCAL_TRAP_BOOT_RESTORED_FIRED:
+        ESP_LOGI(TAG, "trap: restored FIRED from NVS -- the last capture stands, and only a "
+                      "person clears it");
+        break;
+    case LOCAL_TRAP_BOOT_INTERRUPTED_ARMING:
+        ESP_LOGW(TAG, "trap: NVS had an interrupted arming sweep -- not over-centre, the cord "
+                      "has already fallen, starting IDLE at rest");
+        break;
+    case LOCAL_TRAP_BOOT_DEFAULT:
+    default:
+        break; /* already logged above, or genuinely nothing to restore */
+    }
+}
 #endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
@@ -2172,11 +2350,11 @@ static void dispatch_station_frame(const link_frame_t *frame)
                 send_fault(STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE, NULL, 0);
                 ESP_LOGW(TAG, "ARM downlink: clock untrusted, obeying an "
                               "expiry this node cannot judge");
-                local_trap_on_arm(&local_cycle);
+                apply_local_trap_arm();
                 break;
             case LOCAL_TRAP_ARM_ACCEPT:
             default:
-                local_trap_on_arm(&local_cycle);
+                apply_local_trap_arm();
                 ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
                          (int)trap_cycle_state(&local_cycle));
                 break;
@@ -2210,7 +2388,7 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * node_state() below (the main loop's per-tick call) picks up
              * the resulting IDLE/no-op on its very next pass; no separate
              * sync call is needed here. */
-            trap_cycle_disarm_result_t result = local_trap_on_disarm(&local_cycle);
+            trap_cycle_disarm_result_t result = apply_local_trap_disarm();
             if (result == TRAP_CYCLE_DISARM_RELEASED) {
                 ESP_LOGI(TAG, "DISARM: released locally, no capture recorded");
             }
@@ -2846,11 +3024,16 @@ void reader_main(void)
 #endif
     reads_batch_init(&reads_batch);
 #ifdef READER_LOCAL_SERVO
-    /* This board's own arm/fire cycle, and the servo that sweeps it --
-     * parked at TRAP_CYCLE_ANGLE_REST the instant servo_init() runs, the
-     * same "commit the PWM signal before anything else can run" ordering
-     * apps/release/main.c's own servo_init() uses, for the same reason. */
-    trap_cycle_init(&local_cycle);
+    /* This board's own arm/fire cycle, and the servo that sweeps it -- parked
+     * at whatever angle restore_trap_state_from_nvs() decides the instant
+     * servo_init() runs, the same "commit the PWM signal before anything
+     * else can run" ordering apps/release/main.c's own servo_init() uses,
+     * for the same reason. NVS must be readable before that park, which is
+     * why nvs_flash_init_for_trap_restore() runs here rather than waiting
+     * for trigger_link_init() further down -- see that function's own
+     * comment. */
+    nvs_flash_init_for_trap_restore();
+    restore_trap_state_from_nvs();
     servo_init();
 #endif
 #ifdef READER_START_ARMED
@@ -2976,7 +3159,18 @@ void reader_main(void)
          * local_cycle and synced into node_state before this same pass can
          * read a tag and check station_should_attempt_fire() against it --
          * zero passes of lag, not one. */
-        trap_cycle_tick(&local_cycle);
+        {
+            trap_cycle_state_t before_tick = trap_cycle_state(&local_cycle);
+            trap_cycle_tick(&local_cycle);
+            /* The only place this file's own ARMING -> ARMED transition
+             * happens: persist it so a reboot while ARMED restores at the
+             * wall, not at rest -- see TRAP_STATE_NVS_NAMESPACE's own
+             * comment. Gated on an actual state change, never per tick: the
+             * angle above changes every pass while ARMING, and persisting
+             * that would wear the part for a sweep NVS never needs to know
+             * about (see persist_trap_state()'s own comment). */
+            persist_trap_state_if_changed(before_tick);
+        }
 
         /* Drive the servo only while it is moving or holding. Writing an
          * angle every pass regardless -- which is what this did first --
@@ -3084,6 +3278,10 @@ void reader_main(void)
                      * FIRED, which is a stronger, physically-true guard
                      * than a timer ever was. */
                     if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
+                        /* ARMED -> FIRED, guaranteed by RELEASED: always a
+                         * real state change, so no before/after guard is
+                         * needed here, unlike the tick above. */
+                        persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
                         servo_write(trap_cycle_angle(&local_cycle));
                         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
                         send_captured(tag);

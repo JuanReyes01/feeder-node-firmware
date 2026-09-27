@@ -86,10 +86,30 @@ nothing else: one is tuned for milliseconds, the other for delivery over hours.
 ## Build
 
 ```bash
-pio run -e esp32dev            # build
-pio run -e esp32dev -t upload  # flash over /dev/ttyUSB0
-pio device monitor             # 115200 baud
+pio run -e trap    -t upload --upload-port /dev/ttyUSB0   # the single-board trap
+pio run -e gateway -t upload --upload-port /dev/ttyUSB1   # the ESP-NOW ↔ USB-serial bridge
+pio test -e native                                        # host tests, no board
+pio device monitor -e trap                                # 115200 baud
 ```
+
+Pass `--upload-port` explicitly, as `platformio.ini`'s own header insists: with two boards plugged in,
+auto-detection will happily flash the wrong one.
+
+`pio device monitor -e gateway` prints nothing, and that is by design — `[env:gateway]` silences
+`ESP_LOGx` on UART0 because the framed station protocol rides that same wire. Use `[env:gateway_diag]`,
+with the station disconnected, when you need the log back. `[env:trap]` is exempt from the silencing
+and does print.
+
+The bring-up variants — `reader_diag`, `reader_hunt`, `reader_raw`, `gateway_diag` — are documented
+where they are defined, one comment per environment in `platformio.ini`. Read them there rather than
+trusting a second list here.
+
+Until 2026-09-27 this block said `pio run -e esp32dev`, and that was not a stale command but a
+non-existent one: `esp32dev` is the *board* named in `[esp32_base]`, which is deliberately not an
+`[env]`, so both lines exited with "Unknown environment names" and nobody following this README could
+build or flash anything. The leftover `sdkconfig.esp32dev` from the prototype import (5 Aug) makes the
+name look legitimate enough to spend time on, which is why the mistake is recorded here instead of
+being quietly swapped out.
 
 `backup/esp32-original-firmware-4mb.bin` is the factory image read off the first dev board before it
 was flashed. Keep it.

@@ -199,9 +199,44 @@ static void test_a_fired_arm_also_stops_being_driven(void)
 }
 
 
+/* Kill: read the release's `paired` flag instead of the uplink's (the bug as
+ * shipped -- that flag can never be true in this build, so the LED blinked
+ * "unpaired" forever on a working trap), or let IDLE win over ARMED. */
+static void test_an_armed_trap_shows_armed_whatever_the_uplink_says(void)
+{
+    /* ARMED is the one fact that must never be guessed at: it reads the same
+     * with the station listening and with the station gone. */
+    TEST_ASSERT_EQUAL(STATUS_LED_ARMED, local_trap_led_mode(TRAP_CYCLE_ARMED, true));
+    TEST_ASSERT_EQUAL(STATUS_LED_ARMED, local_trap_led_mode(TRAP_CYCLE_ARMED, false));
+}
+
+static void test_an_idle_trap_nobody_can_hear_blinks(void)
+{
+    TEST_ASSERT_EQUAL(STATUS_LED_UNPAIRED, local_trap_led_mode(TRAP_CYCLE_IDLE, false));
+}
+
+static void test_an_idle_connected_trap_is_dark_not_blinking(void)
+{
+    /* Blinking at rest reads as activity to whoever is standing there. */
+    TEST_ASSERT_EQUAL(STATUS_LED_OFF, local_trap_led_mode(TRAP_CYCLE_IDLE, true));
+}
+
+static void test_arming_and_fired_report_themselves(void)
+{
+    TEST_ASSERT_EQUAL(STATUS_LED_ARMING, local_trap_led_mode(TRAP_CYCLE_ARMING, true));
+    TEST_ASSERT_EQUAL(STATUS_LED_ARMING, local_trap_led_mode(TRAP_CYCLE_ARMING, false));
+    TEST_ASSERT_EQUAL(STATUS_LED_FIRED, local_trap_led_mode(TRAP_CYCLE_FIRED, true));
+    TEST_ASSERT_EQUAL(STATUS_LED_FIRED, local_trap_led_mode(TRAP_CYCLE_FIRED, false));
+}
+
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_an_armed_trap_shows_armed_whatever_the_uplink_says);
+    RUN_TEST(test_an_idle_trap_nobody_can_hear_blinks);
+    RUN_TEST(test_an_idle_connected_trap_is_dark_not_blinking);
+    RUN_TEST(test_arming_and_fired_report_themselves);
     RUN_TEST(test_a_moving_arm_is_driven);
     RUN_TEST(test_a_holding_arm_is_driven_for_as_long_as_it_holds);
     RUN_TEST(test_a_disarmed_arm_is_driven_only_long_enough_to_arrive);

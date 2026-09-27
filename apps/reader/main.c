@@ -2442,10 +2442,21 @@ static void status_led_gpio_init(void)
  * the net is armed" -- rather than as one ambiguous universal fact. */
 static void update_status_led(void)
 {
+#ifdef READER_LOCAL_SERVO
+    /* One board, one LED, two facts to carry -- the split above assumes a
+     * release board with an LED of its own, and there isn't one. Reading
+     * `paired` here was a real bug: discover_release() is compiled out of
+     * this build, so that flag can never become true and the LED blinked
+     * "unpaired" forever on a trap that was working (bench, 2026-09-27).
+     * The composition rule lives in components/local_trap, host-tested. */
+    status_led_mode_t mode = local_trap_led_mode(trap_cycle_state(&local_cycle),
+                                                 gateway_paired);
+#else
     /* Honest now, not just once: `paired` is cleared by
      * check_release_liveness() the moment the release stops answering, not
      * only ever set -- see peer_liveness.h and this fix's report. */
     status_led_mode_t mode = paired ? STATUS_LED_CONNECTED : STATUS_LED_UNPAIRED;
+#endif
 
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);

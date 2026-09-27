@@ -1,4 +1,5 @@
 #include "local_trap.h"
+#include "status_led.h"
 
 void local_trap_on_arm(trap_cycle_t *cycle)
 {
@@ -47,4 +48,23 @@ bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
     }
     /* IDLE or FIRED: nothing to hold. Drive only long enough to arrive. */
     return ms_since_angle_change < LOCAL_TRAP_SETTLE_MS;
+}
+
+status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_paired)
+{
+    switch (state) {
+    case TRAP_CYCLE_ARMING:
+        return STATUS_LED_ARMING;
+    case TRAP_CYCLE_ARMED:
+        return STATUS_LED_ARMED;
+    case TRAP_CYCLE_FIRED:
+        return STATUS_LED_FIRED;
+    case TRAP_CYCLE_IDLE:
+    default:
+        /* Nothing is happening, so the LED's one job is to say whether anyone
+         * is listening. Dark when they are -- a connected idle trap should not
+         * blink, because blinking reads as activity to whoever is standing
+         * there (status_led.h on STATUS_LED_OFF). */
+        return uplink_paired ? STATUS_LED_OFF : STATUS_LED_UNPAIRED;
+    }
 }

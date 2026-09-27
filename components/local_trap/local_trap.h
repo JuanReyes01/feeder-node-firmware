@@ -51,6 +51,7 @@
 
 #include "station_proto.h"
 #include "trap_cycle.h"
+#include "status_led.h"
 
 /* ARM downlink, in this configuration: starts the sweep, the same act a
  * button press at the trap used to be -- see apps/reader/main.c's own
@@ -80,6 +81,27 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
  * and has since gone quiet (!peer_alive). has_remote_release short-circuits
  * the other two in the single-board build, where there is no peer to lose in
  * the first place -- see this file's own header comment. */
+/* Which LED mode a single-board trap should show.
+ *
+ * The two-board design splits this deliberately: the reader's LED reports the
+ * link and the release's reports the trap, and an operator reads both at once
+ * as one composite answer (apps/reader/main.c's own comment on
+ * update_status_led()). A single-board trap has one LED for both facts, so it
+ * has to compose them itself.
+ *
+ * The rule: while the trap is doing something -- ARMING, ARMED, FIRED -- that
+ * state wins, because it is what matters to whoever is standing at the trap,
+ * and ARMED in particular is the one fact that must never be guessed at. Only
+ * when the trap is IDLE does the LED fall back to reporting the uplink, since
+ * an idle trap nobody can hear is the failure that otherwise looks identical
+ * to an idle trap working perfectly.
+ *
+ * Fixed on the bench 2026-09-27: the reader's LED read `paired`, the *release*
+ * pairing flag, which `discover_release()` being compiled out of this build
+ * means can never become true. It blinked "unpaired" forever, on a trap that
+ * was working. */
+status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_paired);
+
 /* How long the servo keeps being driven after it last had somewhere to go.
  * Long enough for the arm to actually arrive; short enough that a trap at
  * rest is not burning current. */

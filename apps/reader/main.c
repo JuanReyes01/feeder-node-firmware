@@ -47,6 +47,45 @@
  *     a capture -- rather than this file merely flipping a local bit while
  *     a wound servo keeps stalling against its stop.
  *
+ * READER_LOCAL_SERVO (a new build, alongside STATION_LINK_WIFI and
+ * STATION_LINK_GATEWAY above, the same additive way): the servo signal was
+ * physically rewired from the release board's own PWM pin onto THIS
+ * board's GPIO26 -- one ESP32 is now the whole trap, and arming is a
+ * command from the station instead of a button at the feeder. Every
+ * paragraph above describes the two-board split and is otherwise
+ * unaffected: docs/design.md 3.1's two-board design, apps/release/main.c
+ * and the ESP-NOW trigger link all keep building and behaving exactly as
+ * they do without this flag. With it:
+ *
+ *   - This file owns components/trap_cycle directly (local_cycle below)
+ *     instead of mirroring a RELEASE_STATE report: ticked, swept, and
+ *     synced into node_state once per loop pass (local_trap_sync_node_
+ *     state(), components/local_trap) -- the same mapping
+ *     apply_release_state() already used, now against a local cycle
+ *     instead of a wire byte.
+ *   - ARM starts the sweep (local_trap_on_arm(), calling
+ *     trap_cycle_on_arm_press() -- UNGUARDED, allows a re-arm from FIRED)
+ *     in place of STATION_FAULT_ARM_REQUIRES_PRESENCE; DISARM releases
+ *     locally (local_trap_on_disarm()) in place of forward_disarm_to_
+ *     release(). This answers messages.md's open question #3 ("can a
+ *     fired trap be re-armed remotely") for this configuration: yes.
+ *   - A target tag drives trap_cycle_on_fire() against the local cycle
+ *     directly, synchronously, in the same pass the tag was read -- no
+ *     ESP-NOW round trip, no pending_capture (trap_cycle's own ARMED-only
+ *     guard already refuses a second fire while FIRED).
+ *   - check_release_liveness() never reports STATION_FAULT_RELEASE_
+ *     UNREACHABLE in this build: there is no remote release to lose. See
+ *     components/local_trap's own header comment for why this is a
+ *     host-tested invariant, not merely an absence of code that happens to
+ *     never trigger.
+ *   - The SD write and its fsync (sd_record_append() below) are completely
+ *     untouched by any of this, on purpose: this board's servo now shares
+ *     this board's own power rail, and docs/design.md 3.1's own reasoning
+ *     for the two-board split ("a firing servo cannot sag anything the
+ *     reader depends on") no longer holds here by construction -- a
+ *     mid-sweep brownout can still cost this line in flight, exactly as
+ *     before, but never more than that.
+ *
  * Not here yet: VISIT, the collapsed station-facing summary docs/design.md
  * 3.3 describes -- "a feeding animal produces dozens of reads per visit; the
  * node collapses them into one visit event". This change is the other half
@@ -93,12 +132,14 @@
 
 #include "cobs.h"
 #include "link_frame.h"
+#include "local_trap.h"
 #include "pcf8523.h"
 #include "peer_liveness.h"
 #include "pending_capture.h"
 #include "reads_batch.h"
 #include "rfid_frame.h"
 #include "sd_record.h"
+#include "servo_pwm.h"
 #include "station_proto.h"
 #include "status_led.h"
 #include "target_list.h"
@@ -157,12 +198,29 @@
  * and cobs.h are already included above, and this build reuses all three
  * exactly as the trigger link itself already does. */
 
+/* The single-board trap build: this board's GPIO26 now carries the servo
+ * PWM signal that used to leave this board entirely over ESP-NOW -- see
+ * this file's own header comment. driver/ledc.h is the one new include this
+ * adds; everything else (trap_cycle.h, local_trap.h, servo_pwm.h) is
+ * already included above, unconditionally, since apply_release_state()
+ * (the two-board build's own mirror) already needed trap_cycle.h and now
+ * shares its mapping with this build through local_trap.h. */
+#ifdef READER_LOCAL_SERVO
+#include "driver/ledc.h"
+#endif /* READER_LOCAL_SERVO */
+
 static const char *TAG = "reader";
 
 #define NODE_ID          1
 
-/* A bird at the feeder produces dozens of reads. Fire once, then hold off. */
+#ifndef READER_LOCAL_SERVO
+/* A bird at the feeder produces dozens of reads. Fire once, then hold off.
+ * Only ask_the_release_to_fire() uses this: the single-board build's own
+ * gate is trap_cycle's ARMED-only guard on trap_cycle_on_fire() instead --
+ * see that call site's own comment for why a cooldown timer is not needed
+ * there. */
 #define FIRE_COOLDOWN_MS 5000
+#endif /* READER_LOCAL_SERVO */
 
 static uint8_t release_mac[TRIGGER_LINK_MAC_BYTES];
 static bool paired = false;
@@ -184,7 +242,9 @@ static peer_liveness_t gateway_liveness;
 /* When the tag was parsed. The number that matters is from here to the
  * release's confirmation: everything the animal's presence has to outlast. */
 static int64_t tag_seen_us = 0;
+#ifndef READER_LOCAL_SERVO
 static int64_t last_fire_us = 0;
+#endif /* READER_LOCAL_SERVO */
 
 /* Tracks the one fire this reader can have in flight at a time, from the
  * moment FIRE is sent to the moment the release confirms it, says it could
@@ -326,6 +386,17 @@ static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
 
+#ifdef READER_LOCAL_SERVO
+/* This board's own arm/fire cycle, and the servo that sweeps it -- see this
+ * file's own header comment (READER_LOCAL_SERVO paragraph). Declared here,
+ * with the rest of this file's globals, rather than down where servo_init()/
+ * servo_write() are defined: dispatch_station_frame() (below, but still well
+ * before that hardware-setup section) needs it for ARM/DISARM, and C has no
+ * forward declaration for a global variable the way it does for a
+ * function. */
+static trap_cycle_t local_cycle;
+#endif /* READER_LOCAL_SERVO */
+
 #ifdef STATION_LINK_GATEWAY
 /* The one forward declaration in this file. dispatch_station_frame() is
  * defined much further down, next to the other station-link transports'
@@ -410,9 +481,17 @@ static uint32_t last_read_epoch = 0;
  * section describes. Revisit alongside the radio-gateway piece. */
 #define STATION_HEARTBEAT_PERIOD_MS 5000
 
+#ifndef READER_LOCAL_SERVO
 /* Asks whoever is out there to identify itself, so nobody has to copy a MAC
  * address by hand. Pairing this way is a bench convenience; the field version
- * keeps the peer in NVS and encrypts the link. */
+ * keeps the peer in NVS and encrypts the link.
+ *
+ * Never called in the READER_LOCAL_SERVO build -- this board's servo is its
+ * own GPIO, there is no release to discover, and a broadcast PING that will
+ * never be answered is airtime and a boot-time delay spent on nothing. See
+ * this file's own header comment and components/local_trap's for the
+ * "must not fault for a release that no longer exists" invariant this
+ * absence is half of (the other half is check_release_liveness() below). */
 static void discover_release(void)
 {
     for (int attempt = 0; attempt < 10 && !paired; attempt++) {
@@ -439,6 +518,7 @@ static void discover_release(void)
         ESP_LOGW(TAG, "no release answered: reading tags, firing nothing");
     }
 }
+#endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
 /* Same shape as discover_release() above, deliberately: a broadcast probe,
@@ -484,6 +564,7 @@ static void discover_gateway(void)
 }
 #endif /* STATION_LINK_GATEWAY */
 
+#ifndef READER_LOCAL_SERVO
 /* Returns whether FIRE was actually sent. This is *not* whether a capture
  * happened -- ESP-NOW send is not delivery, and delivery is not proof the
  * servo moved. Sending FIRE only starts a pending_capture; whether it
@@ -491,7 +572,13 @@ static void discover_gateway(void)
  * outcome) is decided later, in service_the_link() and
  * check_pending_capture_timeout(), the moment -- or if -- the release
  * actually answers. Reporting a capture here, on send alone, was the bug
- * this fix closes. */
+ * this fix closes.
+ *
+ * Never called in the READER_LOCAL_SERVO build: there is no ESP-NOW round
+ * trip to make there, no "did it arrive" to wait on -- the tag-read loop
+ * below calls trap_cycle_on_fire() against its own local cycle directly and
+ * finds out synchronously, in the same pass. See this file's own header
+ * comment (item 4: "a target tag drives the servo directly"). */
 static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
 {
     if (!paired) {
@@ -518,6 +605,7 @@ static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
     ESP_LOGI(TAG, "FIRE sent");
     return true;
 }
+#endif /* READER_LOCAL_SERVO */
 
 /* The station link rides UART0, the pins already wired to the board's onboard
  * USB-serial bridge -- confirmed against docs/hardware/wiring.md, which wires
@@ -1488,6 +1576,7 @@ static void sd_record_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_u
  * than partially trusted. */
 #define RELEASE_STATE_PAYLOAD_BYTES 3
 
+#ifndef READER_LOCAL_SERVO
 /* Mirrors the release's own reported trap_cycle state into this node's
  * station-facing node_state -- see this file's header comment on why the
  * reader no longer decides "armed" on its own.
@@ -1533,23 +1622,19 @@ static void sd_record_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_u
  * reporting FIRED -- the last capture stands, nothing new is confirmed
  * yet) and then ARMED once the sweep completes (mark_armed() now clears
  * FIRED, per above) -- one clean flip from fired straight to armed, with no
- * misleading "idle" flash in between while the mechanism is still winding. */
+ * misleading "idle" flash in between while the mechanism is still winding.
+ *
+ * The mapping itself now lives in components/local_trap
+ * (local_trap_sync_node_state()), host-tested there -- this function is now
+ * only the "a wire byte IS a trap_cycle_state_t" cast that only this,
+ * two-board build needs. apps/reader/main.c's READER_LOCAL_SERVO build
+ * calls local_trap_sync_node_state() directly, against its own local cycle,
+ * with no wire byte in between -- see this file's own header comment. */
 static void apply_release_state(uint8_t release_state)
 {
-    switch (release_state) {
-    case TRAP_CYCLE_ARMED:
-        station_node_state_mark_armed(&node_state);
-        break;
-    case TRAP_CYCLE_FIRED:
-        station_node_state_mark_fired(&node_state);
-        break;
-    case TRAP_CYCLE_IDLE:
-    case TRAP_CYCLE_ARMING:
-    default:
-        station_node_state_disarm(&node_state);
-        break;
-    }
+    local_trap_sync_node_state((trap_cycle_state_t)release_state, &node_state);
 }
+#endif /* READER_LOCAL_SERVO */
 
 /* Drains whatever the release has said. Called with no wait, from the loop. */
 static void service_the_link(void)
@@ -1606,7 +1691,21 @@ static void service_the_link(void)
                 send_fault(STATION_FAULT_SERVO_STALLED, frame.payload, detail_len);
                 ESP_LOGW(TAG, "the release could not fire");
             }
-        } else if (frame.msg_type == LINK_MSG_RELEASE_STATE) {
+        }
+#ifndef READER_LOCAL_SERVO
+        /* This whole branch pairs with, and mirrors, a SEPARATE release
+         * board -- see this file's header comment and
+         * apply_release_state()'s own. This build owns its servo directly
+         * (READER_LOCAL_SERVO's own main-loop block calls
+         * local_trap_sync_node_state() against its local cycle every tick,
+         * no wire message involved), and discover_release() below never
+         * runs in this build, so a stray LINK_MSG_RELEASE_STATE from
+         * anywhere else on the same ESP-NOW channel must not be allowed to
+         * "pair" this trap with a release it does not have -- excluding
+         * this branch entirely, rather than trusting `paired` to simply
+         * never happen to become true, is what makes that airtight by
+         * construction instead of by luck. */
+        else if (frame.msg_type == LINK_MSG_RELEASE_STATE) {
             if (!paired) {
                 /* A late answer to a discovery ping. discover_release() only
                  * listened for five seconds at boot, so a release that was
@@ -1635,6 +1734,7 @@ static void service_the_link(void)
                 apply_release_state(frame.payload[0]);
             }
         }
+#endif /* READER_LOCAL_SERVO */
 #ifdef STATION_LINK_GATEWAY
         else if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
             if (!gateway_paired) {
@@ -1727,13 +1827,27 @@ static void check_trigger_link_channel(void)
 /* Polled once per loop pass. A release that has stopped answering must not
  * keep receiving fires into the void, and must not keep being shown as
  * armed -- docs/design.md 3.6: "a silent release makes the trap report
- * Fault rather than pretend it can still catch something." */
+ * Fault rather than pretend it can still catch something."
+ *
+ * The actual decision is components/local_trap's own
+ * local_trap_release_should_report_unreachable(), host-tested there --
+ * this function only supplies the three inputs it needs. has_remote_release
+ * is this file's own #ifdef READER_LOCAL_SERVO collapsed to a compile-time
+ * constant: false in the single-board build, where there is no release to
+ * lose in the first place, so the fault below can never fire regardless of
+ * `paired` or the liveness timer -- see this task's own "a trap that works
+ * while reporting a fault is as wrong as one that fails while reporting
+ * health." True in the two-board build, where this reduces to exactly the
+ * `paired && !peer_alive` this function always checked. */
 static void check_release_liveness(void)
 {
-    if (!paired) {
-        return;
-    }
-    if (peer_liveness_is_alive(&release_liveness, esp_timer_get_time())) {
+#ifdef READER_LOCAL_SERVO
+    const bool has_remote_release = false;
+#else
+    const bool has_remote_release = true;
+#endif
+    bool peer_alive = peer_liveness_is_alive(&release_liveness, esp_timer_get_time());
+    if (!local_trap_release_should_report_unreachable(has_remote_release, paired, peer_alive)) {
         return;
     }
     paired = false;
@@ -1793,6 +1907,7 @@ static void check_reads_batch_timeout(void)
  * tags. */
 #define REDISCOVER_EVERY_MS 5000
 
+#ifndef READER_LOCAL_SERVO
 static void maybe_ping_for_release(void)
 {
     static int64_t last_ping_us = 0;
@@ -1810,6 +1925,7 @@ static void maybe_ping_for_release(void)
         trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
     }
 }
+#endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
 /* Same shape as maybe_ping_for_release() above, its own timer kept
@@ -1836,13 +1952,19 @@ static void maybe_ping_for_gateway(void)
 }
 #endif /* STATION_LINK_GATEWAY */
 
+#ifndef READER_LOCAL_SERVO
 /* Forwards a DISARM downlink to the paired release over the trigger link --
  * see this file's header comment for why this must be real. If no release
  * is currently paired, there is nowhere to send it: this is not reported as
  * a fresh fault here, since check_release_liveness() (called every loop
  * pass) already reports STATION_FAULT_RELEASE_UNREACHABLE continuously for
  * as long as that stays true, and a second, identical uplink from this call
- * site would only be noise. */
+ * site would only be noise.
+ *
+ * Never called in the READER_LOCAL_SERVO build: this board's own DISARM
+ * handling (dispatch_station_frame() below) calls local_trap_on_disarm()
+ * against its local cycle directly instead -- there is no separate release
+ * to forward anything to. */
 static void forward_disarm_to_release(void)
 {
     if (!paired) {
@@ -1851,6 +1973,7 @@ static void forward_disarm_to_release(void)
     }
     trigger_link_send(release_mac, LINK_MSG_DISARM, NULL, 0);
 }
+#endif /* READER_LOCAL_SERVO */
 
 /* ARM/DISARM/SET_TARGETS/TIME_SYNC are the downlink types this slice
  * understands; everything else (ACK included) is dropped silently, as
@@ -1868,10 +1991,27 @@ static void dispatch_station_frame(const link_frame_t *frame)
     if (frame->msg_type == STATION_MSG_ARM) {
         station_arm_t arm;
         if (station_decode_arm(frame->payload, frame->payload_len, &arm)) {
-            /* expires_epoch is ignored: moot, since ARM no longer arms
-             * anything remotely (see below) regardless of whether this
-             * node's clock is trustworthy enough to expire it against. */
+            /* expires_epoch is ignored in both configurations: moot in the
+             * two-board build, since ARM does not arm anything remotely
+             * there regardless of clock trust; not yet implemented in this
+             * one either -- SET_TARGETS-style expiry is future work, out of
+             * scope for making the servo local. */
             (void)arm;
+#ifdef READER_LOCAL_SERVO
+            /* This board's own servo IS the mechanism now: ARM starts the
+             * same sweep a person's button press at the trap used to --
+             * see this file's own header comment and
+             * components/local_trap's for why local_trap_on_arm() (which
+             * calls trap_cycle_on_arm_press(), UNGUARDED, allowing a re-arm
+             * from FIRED) is the right door here, not
+             * station_node_state_arm() (GUARDED, refuses while FIRED --
+             * exactly right for the two-board build below, exactly wrong
+             * here: that guard exists to require a person at the trap, and
+             * here the "person" is this call itself). */
+            local_trap_on_arm(&local_cycle);
+            ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
+                     (int)trap_cycle_state(&local_cycle));
+#else
             /* ARM can no longer arm anything: see this file's own
              * header comment -- the servo only winds because a person
              * places the cord and presses the button on device 2, and
@@ -1889,14 +2029,28 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * own comment for the tradeoff this makes. */
             send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, NULL, 0);
             ESP_LOGW(TAG, "ARM downlink rejected: arming needs a person at the trap");
+#endif /* READER_LOCAL_SERVO */
         }
     } else if (frame->msg_type == STATION_MSG_DISARM) {
         if (station_decode_disarm(frame->payload, frame->payload_len)) {
+#ifdef READER_LOCAL_SERVO
+            /* Releases locally, without recording a capture -- same
+             * physical motion FIRE uses, reported as IDLE never FIRED (see
+             * trap_cycle_on_disarm()'s own doc comment). local_trap_sync_
+             * node_state() below (the main loop's per-tick call) picks up
+             * the resulting IDLE/no-op on its very next pass; no separate
+             * sync call is needed here. */
+            trap_cycle_disarm_result_t result = local_trap_on_disarm(&local_cycle);
+            if (result == TRAP_CYCLE_DISARM_RELEASED) {
+                ESP_LOGI(TAG, "DISARM: released locally, no capture recorded");
+            }
+#else
             /* DISARM forwards to the release: only it can command the
              * servo, and this node no longer keeps an armed bit of its
              * own to fake standing down with -- see this file's own
              * header comment. */
             forward_disarm_to_release();
+#endif /* READER_LOCAL_SERVO */
         }
     } else if (frame->msg_type == STATION_MSG_SET_TARGETS) {
         station_set_targets_t part;
@@ -2275,6 +2429,80 @@ static void update_status_led(void)
     gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);
 }
 
+#ifdef READER_LOCAL_SERVO
+/* One ESP32 is now the whole trap: the servo signal was physically rewired
+ * from the release board's own PWM pin onto THIS board's GPIO26, so this
+ * board owns components/trap_cycle directly and ticks/sweeps/reports it
+ * itself -- see this file's own header comment for the full architecture
+ * change this build adds, and components/local_trap's for the three
+ * decisions ("ARM must be accepted while FIRED", "must not report armed
+ * before the wall", "must not fault for a release that no longer exists")
+ * that had to be pulled out of this file to be host-tested at all.
+ *
+ * GPIO26 matches apps/release/main.c's own SERVO_GPIO -- the same pin
+ * number on a physically distinct board is not a collision, the same
+ * reasoning apps/release/main.c's own ARM_BUTTON_GPIO comment already gives
+ * for GPIO33 (SD_CS_GPIO here, ARM_BUTTON_GPIO there -- two ESP32s that
+ * "share no wire at all" per docs/design.md). This board's other pins are
+ * RTC_SDA/SCL_GPIO (21/22), SD_SCK/MISO/MOSI/CS (18/19/23/33),
+ * READER_RX_GPIO (14 or 27), READER_POWER_GPIO (25), READER_LED_GPIO (4)
+ * and STATUS_LED_GPIO (2) -- GPIO26 is free.
+ *
+ * angle_to_pulse_us()/servo_write()/the LEDC setup are the same formulas
+ * apps/release/main.c already had, proven once in components/servo_pwm
+ * (host-tested) rather than carried here as a second, unverified copy. */
+#define SERVO_GPIO          26
+#define SERVO_FREQ_HZ       50
+#define SERVO_PERIOD_US     (1000000 / SERVO_FREQ_HZ)
+#define SERVO_MIN_US        500
+#define SERVO_MAX_US        2400
+#define LEDC_DUTY_RES       LEDC_TIMER_14_BIT
+#define LEDC_SPEED_MODE     LEDC_LOW_SPEED_MODE
+#define LEDC_CHANNEL        LEDC_CHANNEL_0
+
+static void servo_write(int angle)
+{
+    uint32_t pulse_us = servo_pwm_angle_to_pulse_us(angle, SERVO_MIN_US, SERVO_MAX_US);
+    uint32_t duty = servo_pwm_pulse_us_to_duty(pulse_us, SERVO_PERIOD_US, (uint32_t)LEDC_DUTY_RES);
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_SPEED_MODE, LEDC_CHANNEL, duty));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_SPEED_MODE, LEDC_CHANNEL));
+}
+
+static void servo_init(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_SPEED_MODE,
+        .duty_resolution = LEDC_DUTY_RES,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = SERVO_FREQ_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+    const ledc_channel_config_t channel = {
+        .gpio_num = SERVO_GPIO,
+        .speed_mode = LEDC_SPEED_MODE,
+        .channel = LEDC_CHANNEL,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+
+    /* Parks at rest immediately -- the same reason apps/release/main.c's
+     * own servo_init() does this before anything else can run: a reboot
+     * mid-arm must not leave the PWM signal at whatever duty the LEDC
+     * peripheral happens to reset to. See docs/pending.md's own "a release
+     * board that reboots while armed frees the animal in silence" -- this
+     * is that same physical fact, now on this board, unchanged by moving
+     * the servo here (trap_cycle_init() still always yields IDLE at rest,
+     * "regardless of whatever was in memory before"). Not fixed by this
+     * change, and not worsened by it either -- see this file's own header
+     * comment on why a mechanical latch, not firmware, is the real fix. */
+    servo_write(TRAP_CYCLE_ANGLE_REST);
+}
+#endif /* READER_LOCAL_SERVO */
+
 #ifdef READER_HUNT
 /* Bring-up only, and it never returns: find which pin the module's TXD is
  * actually on, instead of deducing it.
@@ -2392,6 +2620,14 @@ void reader_main(void)
     peer_liveness_init(&gateway_liveness);
 #endif
     reads_batch_init(&reads_batch);
+#ifdef READER_LOCAL_SERVO
+    /* This board's own arm/fire cycle, and the servo that sweeps it --
+     * parked at TRAP_CYCLE_ANGLE_REST the instant servo_init() runs, the
+     * same "commit the PWM signal before anything else can run" ordering
+     * apps/release/main.c's own servo_init() uses, for the same reason. */
+    trap_cycle_init(&local_cycle);
+    servo_init();
+#endif
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
      * station link nothing can send ARM -- so without this the servo can never
@@ -2434,7 +2670,9 @@ void reader_main(void)
      * earlier would read from a partition that may not have been brought
      * up yet. */
     restore_targets_from_nvs();
+#ifndef READER_LOCAL_SERVO
     discover_release();
+#endif
 #ifdef STATION_LINK_GATEWAY
     discover_gateway();
 #endif
@@ -2471,7 +2709,9 @@ void reader_main(void)
          * the station uplink's own timer, independent of the trigger link
          * both of them watch. */
         check_reads_batch_timeout();
+#ifndef READER_LOCAL_SERVO
         maybe_ping_for_release();
+#endif
 #ifdef STATION_LINK_GATEWAY
         maybe_ping_for_gateway();
 #endif
@@ -2481,6 +2721,22 @@ void reader_main(void)
 #endif
 #ifdef STATION_LINK_WIFI
         check_trigger_link_channel();
+#endif
+#ifdef READER_LOCAL_SERVO
+        /* This board's own arm/fire cycle: ticked, swept and reported once
+         * per loop pass -- the same "recompute fresh, cannot drift" shape
+         * apps/release/main.c's own main loop already uses for the same
+         * three calls, just against a LOCAL cycle instead of one whose
+         * state arrives over the trigger link. Placed last, right before
+         * the UART read below and after service_station_link() above: an
+         * ARM/DISARM decoded THIS pass (dispatch_station_frame(), reached
+         * through service_station_link() just above) is applied to
+         * local_cycle and synced into node_state before this same pass can
+         * read a tag and check station_should_attempt_fire() against it --
+         * zero passes of lag, not one. */
+        trap_cycle_tick(&local_cycle);
+        servo_write(trap_cycle_angle(&local_cycle));
+        local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
 #endif
 
         int len = uart_read_bytes(READER_UART, chunk, sizeof(chunk),
@@ -2550,6 +2806,25 @@ void reader_main(void)
                  * the station link this file now also carries -- see that
                  * function's own header comment. */
                 if (station_should_attempt_fire(&node_state, target_list_contains(&targets, tag))) {
+#ifdef READER_LOCAL_SERVO
+                    /* No ESP-NOW round trip: this board's own servo is
+                     * GPIO26, so trap_cycle_on_fire() against the LOCAL
+                     * cycle either releases the mechanism synchronously,
+                     * in this same pass, or (mid-ARMING, already FIRED --
+                     * see trap_cycle_on_fire()'s own guard) does nothing,
+                     * both known immediately, with nothing to await and
+                     * nothing that can time out. This is what makes
+                     * pending_capture unnecessary here: trap_cycle's own
+                     * ARMED-only gate already refuses a second fire while
+                     * FIRED, which is a stronger, physically-true guard
+                     * than a timer ever was. */
+                    if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
+                        servo_write(trap_cycle_angle(&local_cycle));
+                        local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
+                        send_captured(tag);
+                        ESP_LOGI(TAG, "FIRED locally (no station-link round trip)");
+                    }
+#else
                     /* FIRE is sent here, at most -- never a CAPTURED. Whether
                      * this genuinely becomes a capture, a FAULT, or nothing
                      * (unpaired, still in cooldown, or a fire already
@@ -2559,6 +2834,7 @@ void reader_main(void)
                      * reporting a capture right here, on send alone, was the
                      * bug this fix closes. */
                     ask_the_release_to_fire(tag);
+#endif /* READER_LOCAL_SERVO */
                 }
 
                 /* Always last for this read, strictly after the fire

@@ -69,14 +69,15 @@ static void test_on_disarm_while_armed_releases_to_idle(void)
     TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, trap_cycle_state(&tc));
 }
 
-static void test_on_disarm_while_idle_is_a_noop(void)
+static void test_on_disarm_while_idle_still_drives_the_servo_to_rest(void)
 {
     trap_cycle_t tc;
     trap_cycle_init(&tc);
 
     trap_cycle_disarm_result_t result = local_trap_on_disarm(&tc);
 
-    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_NOOP, result);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_IDLE_DRIVEN, result);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, trap_cycle_state(&tc));
 }
 
 /* ---- local_trap_sync_node_state ------------------------------------------
@@ -397,7 +398,7 @@ int main(void)
     RUN_TEST(test_on_arm_from_idle_starts_arming);
     RUN_TEST(test_on_arm_from_fired_is_accepted_and_starts_arming_again);
     RUN_TEST(test_on_disarm_while_armed_releases_to_idle);
-    RUN_TEST(test_on_disarm_while_idle_is_a_noop);
+    RUN_TEST(test_on_disarm_while_idle_still_drives_the_servo_to_rest);
     RUN_TEST(test_sync_while_arming_does_not_report_armed);
     RUN_TEST(test_sync_reaches_armed_only_once_the_cycle_is_armed);
     RUN_TEST(test_sync_reaches_fired);

@@ -330,19 +330,27 @@ static void test_fire_while_fired_is_ignored(void)
 
 /* ---- DISARM: real, but only where there is something to release --------- */
 
-/* Kill: an on_disarm() that reports RELEASED unconditionally makes this
- * fail -- confirmed live below. Nothing is armed; there is nothing to
- * release. */
-static void test_disarm_while_idle_is_a_noop(void)
+/* Position model, not a state machine: "go to rest" is always a valid
+ * instruction, even with nothing armed to release. This closes a recorded
+ * operator-facing gap -- the station page offers Desarmar on an idle trap,
+ * and under the old no-op it silently did nothing at all. IDLE stays IDLE
+ * (this is not a release, and must never be reported as one), but the servo
+ * is still driven to TRAP_CYCLE_ANGLE_FIRED -- distinguished from a real
+ * RELEASED so a caller can tell "nothing was armed" from "something was".
+ * Kill: leaving `angle` untouched and/or returning the old NOOP unconditionally
+ * (today's behaviour, and the whole reason a command could arrive on the
+ * bench with the arm already physically elsewhere and move nothing) makes
+ * this fail -- confirmed live below. */
+static void test_disarm_while_idle_still_drives_the_servo_to_rest(void)
 {
     trap_cycle_t tc;
     trap_cycle_init(&tc);
 
     trap_cycle_disarm_result_t result = trap_cycle_on_disarm(&tc);
 
-    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_NOOP, result);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_IDLE_DRIVEN, result);
     TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, trap_cycle_state(&tc));
-    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_REST, trap_cycle_angle(&tc));
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ANGLE_FIRED, trap_cycle_angle(&tc));
 }
 
 /* DISARM must be able to interrupt a sweep already under way, not only a
@@ -489,7 +497,7 @@ int main(void)
     RUN_TEST(test_fire_while_idle_is_ignored);
     RUN_TEST(test_fire_while_arming_is_ignored_and_does_not_disturb_the_sweep);
     RUN_TEST(test_fire_while_fired_is_ignored);
-    RUN_TEST(test_disarm_while_idle_is_a_noop);
+    RUN_TEST(test_disarm_while_idle_still_drives_the_servo_to_rest);
     RUN_TEST(test_disarm_while_arming_interrupts_and_returns_to_idle);
     RUN_TEST(test_disarm_while_armed_releases_to_idle_not_fired);
     RUN_TEST(test_disarm_while_fired_is_a_noop);

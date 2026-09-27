@@ -194,8 +194,11 @@ typedef enum {
 trap_cycle_fire_result_t trap_cycle_on_fire(trap_cycle_t *tc);
 
 typedef enum {
-    TRAP_CYCLE_DISARM_NOOP = 0, /* nothing armed: no-op */
-    TRAP_CYCLE_DISARM_RELEASED, /* was ARMING or ARMED: released, without recording a capture */
+    TRAP_CYCLE_DISARM_NOOP = 0,   /* FIRED: untouched -- only a person clears it */
+    TRAP_CYCLE_DISARM_RELEASED,   /* was ARMING or ARMED: released, without recording a capture */
+    TRAP_CYCLE_DISARM_IDLE_DRIVEN, /* was already IDLE: nothing to release, but
+                                     * the servo is driven to rest anyway --
+                                     * see this function's own doc comment */
 } trap_cycle_disarm_result_t;
 
 /* DISARM arrived (forwarded from the station, by way of the reader -- see
@@ -207,9 +210,17 @@ typedef enum {
  * state is always IDLE, never FIRED: that is the whole point of "without
  * recording a capture" -- FIRED is what apps/reader/main.c's mirroring
  * turns into a CAPTURED-eligible report, and DISARM must never be
- * mistakable for one. A no-op while IDLE (nothing to release) or FIRED
- * (only a person clears FIRED, the same rule station_node_state_reset()
- * already applies on the other board). */
+ * mistakable for one.
+ *
+ * IDLE is no longer a plain no-op: under the position model "go to rest" is
+ * always a valid instruction the node obeys, even with nothing armed to
+ * release -- this is what closes a recorded operator-facing gap (the
+ * station page offers Desarmar on an idle trap, and it used to silently do
+ * nothing). The angle is (re)written to TRAP_CYCLE_ANGLE_FIRED and the
+ * result is TRAP_CYCLE_DISARM_IDLE_DRIVEN, distinguished from RELEASED so a
+ * caller never reports a release that did not happen. Only FIRED stays a
+ * true no-op: only a person clears FIRED, the same rule
+ * station_node_state_reset() already applies on the other board. */
 trap_cycle_disarm_result_t trap_cycle_on_disarm(trap_cycle_t *tc);
 
 trap_cycle_state_t trap_cycle_state(const trap_cycle_t *tc);

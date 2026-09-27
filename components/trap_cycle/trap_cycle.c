@@ -73,11 +73,20 @@ trap_cycle_fire_result_t trap_cycle_on_fire(trap_cycle_t *tc)
 
 trap_cycle_disarm_result_t trap_cycle_on_disarm(trap_cycle_t *tc)
 {
-    if (tc->state != TRAP_CYCLE_ARMING && tc->state != TRAP_CYCLE_ARMED) {
+    if (tc->state == TRAP_CYCLE_FIRED) {
+        /* Only a person clears FIRED -- see this file's header comment. */
         return TRAP_CYCLE_DISARM_NOOP;
     }
-    /* Same physical motion as a real release, deliberately a different
-     * resulting state -- see this file's header comment. */
+    if (tc->state == TRAP_CYCLE_IDLE) {
+        /* Nothing armed to release, but the position model says "go to
+         * rest" is still a valid instruction -- see this function's own doc
+         * comment. Same target angle a real release uses; state was already
+         * IDLE and stays IDLE. */
+        tc->angle = TRAP_CYCLE_ANGLE_FIRED;
+        return TRAP_CYCLE_DISARM_IDLE_DRIVEN;
+    }
+    /* ARMING or ARMED: same physical motion as a real release, deliberately
+     * a different resulting state -- see this file's header comment. */
     tc->angle = TRAP_CYCLE_ANGLE_FIRED;
     tc->state = TRAP_CYCLE_IDLE;
     return TRAP_CYCLE_DISARM_RELEASED;

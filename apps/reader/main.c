@@ -2276,8 +2276,25 @@ static void probe_rx_line(void)
 
 /* Every safe pin the reader's TXD could plausibly have landed on. Excluded:
  * 0/2/12/15 (strapping), 6-11 (flash), 25 (this firmware drives it), 34-39 (no
- * internal pulls, so this test cannot classify them). */
-static const int SCAN_PINS[] = {4, 5, 13, 14, 16, 17, 18, 19, 21, 22, 23, 26, 27, 32, 33};
+ * internal pulls, so this test cannot classify them).
+ *
+ * 26 is excluded too when this build drives the servo, and that exclusion is
+ * load-bearing rather than tidy. servo_init() runs *before* this scan so the
+ * arm is parked at a known angle from the first instant; the scan then calls
+ * gpio_config() with GPIO_MODE_INPUT on every pin in this list, which takes
+ * the pin back from the LEDC peripheral and leaves it a plain input. The PWM
+ * stops and never returns -- while trap_cycle keeps counting degrees and
+ * reporting ARMED, because it has no way to see a pin.
+ *
+ * Measured on the bench 2026-09-26: the station showed `armed`, the command
+ * was confirmed by the node's own heartbeat, and the arm never moved. The
+ * same board had driven the servo correctly minutes earlier under
+ * apps/release/main.c, which runs no scan. */
+static const int SCAN_PINS[] = {4, 5, 13, 14, 16, 17, 18, 19, 21, 22, 23,
+#ifndef READER_LOCAL_SERVO
+                                26,
+#endif
+                                27, 32, 33};
 
 /* Finds the wire. A serial transmitter holds its line HIGH when idle and drags
  * it around when it talks, so the pin it is connected to stops obeying the

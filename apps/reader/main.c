@@ -122,6 +122,7 @@
 #include "driver/i2c_master.h"
 #include "driver/sdspi_host.h"
 #include "driver/uart.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
@@ -131,6 +132,7 @@
 #include "nvs.h"
 
 #include "cobs.h"
+#include "hello_announce.h"
 #include "link_frame.h"
 #include "local_trap.h"
 #include "pcf8523.h"
@@ -380,6 +382,84 @@ static void persist_targets_after_set_targets(void)
         ESP_LOGI(TAG, "targets: version %u, %u tags, persisted to NVS",
                  (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets));
     }
+}
+
+/* NVS: one namespace, one key, a single uint16_t -- see restore_or_init_
+ * boot_count() below for what it holds and why. Its own namespace, distinct
+ * from TARGETS_NVS_NAMESPACE above, for the same "nothing else reads or
+ * writes this" reasoning that comment gives. */
+#define BOOT_COUNT_NVS_NAMESPACE "hello"
+#define BOOT_COUNT_NVS_KEY       "boot_count"
+
+/* This boot's own boot_count, read once at start-up and never touched
+ * again -- see hello_boot_count_next()'s own header comment
+ * (components/hello_announce) for what value a fresh part reports and why
+ * a value NVS could not read back trustworthily is folded into that same
+ * case. Sent in HELLO (send_hello() below); nothing else in this firmware
+ * reads it. */
+static uint16_t boot_count;
+
+/* Tracks HELLO's own ack-required retry for this boot -- see
+ * components/hello_announce's header comment for the full argument this
+ * fix exists to make. One instance, matching this firmware's one HELLO per
+ * boot, the same "one instance per reader" reasoning pending_capture_t and
+ * every other caller-owned state struct in this file already follows. */
+static hello_announce_t hello;
+
+/* Reads this node's own boot counter from NVS, increments it once, and
+ * writes it straight back -- called once, here, before the main loop, never
+ * per message and never per frame: a flash write on every uplink would wear
+ * the part out for a counter that only needs to change once a boot
+ * (docs/pending.md's own fix asks for exactly this: "boot_count at node
+ * start-up").
+ *
+ * Every failure path below falls back to boot_count = 1 (via
+ * hello_boot_count_next(false, 0)) and returns without retrying: NVS not
+ * opening, the stored entry not existing (ESP_ERR_NVS_NOT_FOUND, a
+ * genuinely fresh part), an existing entry failing its own CRC check, or
+ * the write-back itself failing are all treated as "nothing this node can
+ * trust", never as a reason to loop, wait, or fail this boot outright.
+ * messages.md: "a node never depends on the station to be safe" -- this
+ * extends the same rule to NVS: nothing about a HELLO this node cannot yet
+ * even construct may delay reader_uart_init(), sd_card_init(), or anything
+ * else this function runs after it returns. A boot_count of 1 reported on
+ * every boot because this NVS partition can never be written is a real,
+ * visible degradation (the station would see boot 1 forever and could not
+ * use it to detect a restart) -- but a silent one is worse, so it is logged,
+ * not hidden, and the trap still arms, still fires, and still writes to the
+ * SD card exactly as if this function had never been called at all. */
+static void restore_or_init_boot_count(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(BOOT_COUNT_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "boot_count: NVS open failed (%s), reporting boot 1 without persisting it",
+                 esp_err_to_name(err));
+        boot_count = hello_boot_count_next(false, 0);
+        return;
+    }
+
+    uint16_t stored = 0;
+    err = nvs_get_u16(handle, BOOT_COUNT_NVS_KEY, &stored);
+    /* ESP_ERR_NVS_NOT_FOUND (a fresh part) and every other error (a failed
+     * CRC check on a corrupt entry, a wrong-type entry, a read failure) are
+     * folded into the same "nothing to trust" case here -- see
+     * hello_boot_count_next()'s own header comment for why that single bool
+     * is the right shape for this call, not three separate cases. */
+    boot_count = hello_boot_count_next(err == ESP_OK, stored);
+
+    err = nvs_set_u16(handle, BOOT_COUNT_NVS_KEY, boot_count);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "boot_count: failed to persist boot %u (%s) -- HELLO still reports it this "
+                      "boot, but a power cut before the next successful write repeats it",
+                 (unsigned)boot_count, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "boot_count: this is boot %u", (unsigned)boot_count);
+    }
+    nvs_close(handle);
 }
 
 static station_node_state_t node_state;
@@ -679,16 +759,24 @@ static int silence_console_logging(const char *fmt, va_list args)
 }
 #endif /* !STATION_LINK_WIFI && !STATION_LINK_GATEWAY */
 
-static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t payload_len)
+/* flags is LINK_FLAG_ACK_REQUIRED for HELLO (send_hello() below) and 0 for
+ * every other uplink this file sends -- HEARTBEAT, CAPTURED, FAULT and READS
+ * still claim no retry behaviour they do not have, exactly as this
+ * function's own comment used to say of every uplink before HELLO needed to
+ * be the one exception. Returns the msg_id this call assigned, or 0 (never a
+ * real value -- station_msg_id_seq_next() starts at 1) if encoding failed,
+ * so a caller that needs to track this frame for its own ack (currently only
+ * hello_announce_note_sent()) has something to match an incoming ACK's
+ * acked_msg_id against. */
+static uint16_t send_station_frame(uint8_t msg_type, uint8_t flags, const uint8_t *payload,
+                                    uint8_t payload_len)
 {
+    const uint16_t msg_id = station_msg_id_seq_next(&station_msg_ids);
     const link_frame_t frame = {
         .msg_type = msg_type,
         .node_id = NODE_ID,
-        .msg_id = station_msg_id_seq_next(&station_msg_ids),
-        /* No ack_required: this slice never retries on one (ACK handling and
-         * retransmission are out of scope), so claiming the flag would
-         * promise a behaviour this build does not have. */
-        .flags = 0,
+        .msg_id = msg_id,
+        .flags = flags,
         .hops = 0,
         .payload_len = payload_len,
         .payload = payload,
@@ -697,7 +785,7 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
     uint8_t raw[LINK_FRAME_MAX];
     size_t raw_len = link_frame_encode(&frame, raw);
     if (raw_len == 0) {
-        return; /* cannot happen with this file's own fixed-size payloads */
+        return 0; /* cannot happen with this file's own fixed-size payloads */
     }
 
 #ifdef STATION_LINK_GATEWAY
@@ -720,7 +808,7 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
     uint8_t encoded[COBS_MAX_ENCODED_BLOCK_BYTES];
     size_t encoded_len = cobs_encode(raw, raw_len, encoded, sizeof(encoded));
     if (encoded_len == 0) {
-        return;
+        return 0;
     }
 
 #ifdef STATION_LINK_WIFI
@@ -745,6 +833,7 @@ static void send_station_frame(uint8_t msg_type, const uint8_t *payload, uint8_t
     uart_write_bytes(STATION_UART, (const char *)&delimiter, 1);
 #endif /* STATION_LINK_WIFI */
 #endif /* !STATION_LINK_GATEWAY */
+    return msg_id;
 }
 
 #ifdef STATION_LINK_WIFI
@@ -1196,6 +1285,49 @@ static bool set_rtc(uint32_t epoch)
     return true;
 }
 
+/* Builds and sends this boot's HELLO, ack_required set -- the one uplink in
+ * this file that claims that flag, because it is the one uplink whose loss
+ * actually matters: see components/hello_announce's own header comment and
+ * docs/pending.md for the whole argument. Called from maybe_send_hello()
+ * below on hello_announce's own retry schedule, never on a fixed period the
+ * way send_heartbeat() is -- there is no "once more, just because time
+ * passed" here, only "again, because nobody has said they got it yet". */
+static void send_hello(void)
+{
+    uint8_t fw_version[3];
+    hello_fw_version_from_string(esp_app_get_description()->version, fw_version);
+
+    const station_hello_t hello_payload = {
+        .fw_version = {fw_version[0], fw_version[1], fw_version[2]},
+#ifdef READER_LOCAL_SERVO
+        .app = STATION_APP_TRAP,
+#else
+        .app = STATION_APP_READER,
+#endif
+        /* Same committed-only value HEARTBEAT reports -- see that
+         * function's own comment on why never a reassembly-in-progress
+         * version. */
+        .targets_version = target_list_version(&targets),
+        .boot_count = boot_count,
+    };
+
+    uint8_t payload[STATION_HELLO_PAYLOAD_BYTES];
+    size_t len = station_encode_hello(&hello_payload, payload, sizeof(payload));
+    uint16_t msg_id = send_station_frame(STATION_MSG_HELLO, LINK_FLAG_ACK_REQUIRED, payload,
+                                          (uint8_t)len);
+    hello_announce_note_sent(&hello, msg_id, esp_timer_get_time());
+}
+
+/* Polled every loop pass, same shape as maybe_send_heartbeat() below, but
+ * driven by hello_announce_should_send()'s own backoff/acknowledged state
+ * instead of a fixed period -- see that function's own header comment. */
+static void maybe_send_hello(void)
+{
+    if (hello_announce_should_send(&hello, esp_timer_get_time())) {
+        send_hello();
+    }
+}
+
 static void send_heartbeat(void)
 {
     uint32_t epoch = 0;
@@ -1224,7 +1356,7 @@ static void send_heartbeat(void)
 
     uint8_t payload[STATION_HEARTBEAT_PAYLOAD_BYTES];
     size_t len = station_encode_heartbeat(&hb, payload, sizeof(payload));
-    send_station_frame(STATION_MSG_HEARTBEAT, payload, (uint8_t)len);
+    (void)send_station_frame(STATION_MSG_HEARTBEAT, 0, payload, (uint8_t)len);
 }
 
 static void maybe_send_heartbeat(void)
@@ -1261,7 +1393,7 @@ static void send_captured(const uint8_t tag[RFID_TAG_BYTES])
 
     uint8_t payload[STATION_CAPTURED_PAYLOAD_BYTES];
     size_t len = station_encode_captured(&cap, payload, sizeof(payload));
-    send_station_frame(STATION_MSG_CAPTURED, payload, (uint8_t)len);
+    (void)send_station_frame(STATION_MSG_CAPTURED, 0, payload, (uint8_t)len);
 }
 
 /* detail may be longer than this file wants to forward (see
@@ -1281,7 +1413,7 @@ static void send_fault(uint8_t code, const uint8_t *detail, uint8_t detail_len)
     if (len == 0) {
         return; /* cannot happen while every caller respects FAULT_DETAIL_MAX */
     }
-    send_station_frame(STATION_MSG_FAULT, payload, (uint8_t)len);
+    (void)send_station_frame(STATION_MSG_FAULT, 0, payload, (uint8_t)len);
 }
 
 /* Turns whatever reads_batch currently holds into one READS uplink frame
@@ -1324,7 +1456,7 @@ static void send_reads(const char *reason)
     if (len == 0) {
         return; /* cannot happen: reads_batch never opens a batch this encoder refuses */
     }
-    send_station_frame(STATION_MSG_READS, payload, (uint8_t)len);
+    (void)send_station_frame(STATION_MSG_READS, 0, payload, (uint8_t)len);
 
     ESP_LOGI(TAG, "READS: flushed %u read%s (clock_trusted=%d, reason: %s)",
              reads_batch.count, reads_batch.count == 1 ? "" : "s",
@@ -1980,9 +2112,12 @@ static void forward_disarm_to_release(void)
 }
 #endif /* READER_LOCAL_SERVO */
 
-/* ARM/DISARM/SET_TARGETS/TIME_SYNC are the downlink types this slice
- * understands; everything else (ACK included) is dropped silently, as
- * scoped. Split out of service_station_link() so both transports -- UART0's
+/* ARM/DISARM/SET_TARGETS/TIME_SYNC/ACK are the downlink types this slice
+ * understands; everything else is dropped silently, as scoped. ACK is
+ * decoded only far enough to feed hello_announce_on_ack() -- see this
+ * function's own STATION_MSG_ACK branch below and components/hello_announce
+ * for why HELLO is the one uplink in this file that needs to know. Split
+ * out of service_station_link() so both transports -- UART0's
  * own byte-at-a-time decode loop below, and STATION_LINK_WIFI's
  * queue-of-already-decoded-frames loop -- run the exact same dispatch:
  * "the same frames, the same COBS ... nothing above it changes" applies to
@@ -2135,6 +2270,17 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * check, so a malformed or out-of-range epoch is refused
              * rather than partially written. */
             (void)set_rtc(sync.epoch);
+        }
+    } else if (frame->msg_type == STATION_MSG_ACK) {
+        station_ack_t ack;
+        if (station_decode_ack(frame->payload, frame->payload_len, &ack)) {
+            /* The only ack_required uplink this file sends is HELLO, so this
+             * is the only thing an incoming ACK could ever be for -- see
+             * send_station_frame()'s own header comment. hello_announce_on_ack()
+             * itself checks acked_msg_id against the HELLO actually pending,
+             * so an ACK for anything else (there is nothing else yet) is
+             * safely ignored rather than assumed. */
+            (void)hello_announce_on_ack(&hello, ack.acked_msg_id);
         }
     }
 }
@@ -2691,6 +2837,7 @@ void reader_main(void)
     station_uart_init();
 #endif
     station_node_state_init(&node_state);
+    hello_announce_init(&hello);
     target_list_init(&targets);
     pending_capture_init(&capture);
     peer_liveness_init(&release_liveness);
@@ -2746,8 +2893,10 @@ void reader_main(void)
     /* NVS is only guaranteed initialised after trigger_link_init() above
      * (its own nvs_flash_init() call) -- restoring the target list any
      * earlier would read from a partition that may not have been brought
-     * up yet. */
+     * up yet. restore_or_init_boot_count() shares that same requirement,
+     * for the same reason. */
     restore_targets_from_nvs();
+    restore_or_init_boot_count();
 #ifndef READER_LOCAL_SERVO
     discover_release();
 #endif
@@ -2795,7 +2944,22 @@ void reader_main(void)
 #endif
 #ifndef READER_DIAG
         service_station_link();
-        maybe_send_heartbeat();
+        /* HELLO before anything periodic: docs/pending.md's whole fix
+         * depends on this boot's own restart announcement reaching the
+         * station before a frame it might otherwise misjudge as a replay
+         * does. maybe_send_hello() runs unconditionally, every pass, on its
+         * own ack-required retry schedule (components/hello_announce);
+         * maybe_send_heartbeat() is gated on hello_announce_first_attempt_
+         * sent() so this boot's very first uplink is always HELLO, never
+         * HEARTBEAT -- see that function's own header comment for why
+         * "attempted once" is the right gate, not "acknowledged". Nothing
+         * else is gated the same way: a tag read's own READS/CAPTURED/FAULT
+         * uplinks must never wait on this, per messages.md's "a node never
+         * depends on the station to be safe". */
+        maybe_send_hello();
+        if (hello_announce_first_attempt_sent(&hello)) {
+            maybe_send_heartbeat();
+        }
 #endif
 #ifdef STATION_LINK_WIFI
         check_trigger_link_channel();

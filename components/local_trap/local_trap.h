@@ -1,0 +1,85 @@
+/* The single-board trap's own policy: apps/reader/main.c's READER_LOCAL_SERVO
+ * build owns components/trap_cycle directly (the servo is this board's own
+ * GPIO26 now, not a message to a separate release board) -- see
+ * apps/reader/main.c's own header comment for the full architecture change.
+ * This component holds the three decisions that used to live implicitly in
+ * the two-board split, pulled out and host-tested the same reason
+ * station_proto.h's station_should_attempt_fire() already was: "this exact
+ * decision is host-tested, including against the station link this file now
+ * also carries", where "this file" there meant apps/reader/main.c, ESP-IDF
+ * app code that cannot run on the host.
+ *
+ * local_trap_on_arm() / local_trap_on_disarm() -- the ARM/DISARM downlink's
+ * call site, in this configuration. Deliberately thin wrappers around
+ * trap_cycle's own on_arm_press()/on_disarm(): the entire point of naming
+ * them is that apps/reader/main.c's dispatch_station_frame() calls THESE,
+ * never station_node_state_arm()/disarm() directly, so the "wrong door"
+ * mistake this codebase has already made once (see
+ * station_node_state_mark_armed()'s own doc comment in station_proto.h,
+ * "the bug this function used to have") cannot recur at this call site: a
+ * caller reaching for the guarded command would find no station_node_state_t
+ * parameter here to reach for. station_node_state_arm()'s FIRED/FAULT guard
+ * exists for a remote command with nobody at the trap to have checked it --
+ * true of the two-board split's ARM downlink, no longer true here, since ARM
+ * now IS the physical action a person's button press used to be.
+ *
+ * local_trap_sync_node_state() -- mirrors this board's own trap_cycle state
+ * into its station-facing node_state, every tick, the same mapping
+ * apps/reader/main.c's apply_release_state() already used for a REPORT
+ * arriving over the wire from a separate release board. Reused verbatim
+ * here against the LOCAL cycle instead: the mapping (mark_armed() only from
+ * ARMED, mark_fired() from FIRED, the guarded disarm() from IDLE/ARMING so a
+ * sweep in progress cannot be reported as ARMED, and cannot clobber a FIRED
+ * or FAULT this node already latched) does not change depending on where
+ * the state came from -- only whether it arrived over ESP-NOW or was read
+ * straight out of RAM.
+ *
+ * local_trap_release_should_report_unreachable() -- the pure form of
+ * apps/reader/main.c's check_release_liveness() guard. That function needs
+ * UART, RFID and a timer to run and cannot be tested on the host; this is
+ * the exact boolean it collapses to, with has_remote_release standing in
+ * for the #ifdef READER_LOCAL_SERVO that decides which build even calls it.
+ * A trap that works while reporting a fault is as wrong as one that fails
+ * while reporting health -- this is the one place that invariant is
+ * host-tested rather than merely inspected.
+ */
+#ifndef LOCAL_TRAP_H
+#define LOCAL_TRAP_H
+
+#include <stdbool.h>
+
+#include "station_proto.h"
+#include "trap_cycle.h"
+
+/* ARM downlink, in this configuration: starts the sweep, the same act a
+ * button press at the trap used to be -- see apps/reader/main.c's own
+ * header comment for why a remote command can stand in for that press now.
+ * Allowed from FIRED (re-arms) exactly as trap_cycle_on_arm_press() already
+ * allows: this answers messages.md's open question #3 ("can a fired trap
+ * be re-armed remotely, or does it always need a person") for this
+ * configuration -- yes, remotely, because the servo IS the mechanism this
+ * board owns, and re-arming it needs nothing a station operator cannot
+ * already see and decide from the trap's own reported state. */
+void local_trap_on_arm(trap_cycle_t *cycle);
+
+/* DISARM downlink, in this configuration: releases without recording a
+ * capture, same physical motion FIRE uses -- see trap_cycle_on_disarm()'s
+ * own doc comment. Returns the result so the caller can log it, the same
+ * way apps/release/main.c already does for its own button-driven disarm. */
+trap_cycle_disarm_result_t local_trap_on_disarm(trap_cycle_t *cycle);
+
+/* Mirrors cycle_state into node_state -- call once per tick (or once per
+ * transition; both are safe, see this file's header comment on why every
+ * branch here is idempotent). */
+void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state);
+
+/* Whether check_release_liveness() (apps/reader/main.c) should ever raise
+ * STATION_FAULT_RELEASE_UNREACHABLE: only when this configuration genuinely
+ * has a remote release board (has_remote_release) that was paired (paired)
+ * and has since gone quiet (!peer_alive). has_remote_release short-circuits
+ * the other two in the single-board build, where there is no peer to lose in
+ * the first place -- see this file's own header comment. */
+bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
+                                                    bool peer_alive);
+
+#endif /* LOCAL_TRAP_H */

@@ -9,5 +9,5 @@ idf_component_register(SRCS "main.c"
                                      trigger_link cobs station_proto status_led button_debounce
                                      pending_capture peer_liveness trap_cycle pcf8523 sd_record
                                      reads_batch target_list station_link_state gateway_route
-                                     servo_pwm
+                                     servo_pwm local_trap
                                      esp_wifi esp_netif esp_event lwip)

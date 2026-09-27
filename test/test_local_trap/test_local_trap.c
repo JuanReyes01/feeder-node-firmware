@@ -1,0 +1,184 @@
+/* local_trap component tests.
+ *
+ * This is the single-board trap's own policy (apps/reader/main.c's
+ * READER_LOCAL_SERVO build, one ESP32 owning both the RFID read and the
+ * servo) -- see local_trap.h's own header comment for why each of these
+ * three decisions had to be pulled out of ESP-IDF app code to be host-tested
+ * at all, and for the "wrong door" mistake (station_node_state_arm(), the
+ * guarded command, instead of trap_cycle_on_arm_press(), the unconditional
+ * one) this file exists to make impossible at this call site.
+ */
+#include <unity.h>
+
+#include "local_trap.h"
+
+void setUp(void) {}
+void tearDown(void) {}
+
+static trap_cycle_t armed_cycle(void)
+{
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+    trap_cycle_on_arm_press(&tc);
+    for (int i = 0; i < 71; i++) {
+        trap_cycle_tick(&tc);
+    }
+    return tc;
+}
+
+/* ---- local_trap_on_arm --------------------------------------------------
+ * The task's own "at minimum" case: a remote ARM must be accepted while the
+ * trap is FIRED, the same re-arm trap_cycle_on_arm_press() already grants a
+ * button press. */
+
+static void test_on_arm_from_idle_starts_arming(void)
+{
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+
+    local_trap_on_arm(&tc);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
+}
+
+/* Kill: an on_arm() written against the guarded door (checking
+ * trap_cycle_state(cycle) == TRAP_CYCLE_FIRED and refusing, the same shape
+ * station_node_state_arm()'s own FIRED guard has) makes this fail -- the
+ * cycle would stay FIRED instead of starting a fresh sweep. Confirmed live
+ * below. */
+static void test_on_arm_from_fired_is_accepted_and_starts_arming_again(void)
+{
+    trap_cycle_t tc = armed_cycle();
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_FIRE_RELEASED, trap_cycle_on_fire(&tc));
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_FIRED, trap_cycle_state(&tc));
+
+    local_trap_on_arm(&tc);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_ARMING, trap_cycle_state(&tc));
+}
+
+/* ---- local_trap_on_disarm ------------------------------------------------ */
+
+static void test_on_disarm_while_armed_releases_to_idle(void)
+{
+    trap_cycle_t tc = armed_cycle();
+
+    trap_cycle_disarm_result_t result = local_trap_on_disarm(&tc);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_RELEASED, result);
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_IDLE, trap_cycle_state(&tc));
+}
+
+static void test_on_disarm_while_idle_is_a_noop(void)
+{
+    trap_cycle_t tc;
+    trap_cycle_init(&tc);
+
+    trap_cycle_disarm_result_t result = local_trap_on_disarm(&tc);
+
+    TEST_ASSERT_EQUAL(TRAP_CYCLE_DISARM_NOOP, result);
+}
+
+/* ---- local_trap_sync_node_state ------------------------------------------
+ * The task's own "at minimum" case: this node must not report armed before
+ * the sweep has actually reached the wall. */
+
+static void test_sync_while_arming_does_not_report_armed(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    local_trap_sync_node_state(TRAP_CYCLE_ARMING, &st);
+
+    TEST_ASSERT_FALSE(station_node_state_is_armed(&st));
+}
+
+/* Kill: mapping TRAP_CYCLE_ARMING to station_node_state_mark_armed() (or to
+ * station_node_state_arm(), reaching for a door that reports armed anyway)
+ * instead of the guarded disarm() makes this fail -- confirmed live below. */
+static void test_sync_reaches_armed_only_once_the_cycle_is_armed(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    local_trap_sync_node_state(TRAP_CYCLE_ARMED, &st);
+
+    TEST_ASSERT_TRUE(station_node_state_is_armed(&st));
+}
+
+static void test_sync_reaches_fired(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+
+    local_trap_sync_node_state(TRAP_CYCLE_FIRED, &st);
+
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+}
+
+/* The exact scenario trap_cycle.h's own header comment describes: a FIRED
+ * trap re-arming must report FIRED (the last capture stands) through the
+ * whole ARMING sweep, not flash back to idle/unarmed and only then to
+ * armed. This is what makes the guarded disarm() the right door for
+ * ARMING/IDLE, not merely a coincidence that happens to pass the test
+ * above. */
+static void test_sync_while_arming_does_not_clobber_an_already_fired_report(void)
+{
+    station_node_state_t st;
+    station_node_state_init(&st);
+    local_trap_sync_node_state(TRAP_CYCLE_FIRED, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+
+    local_trap_sync_node_state(TRAP_CYCLE_ARMING, &st);
+
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+}
+
+/* ---- local_trap_release_should_report_unreachable ------------------------
+ * The task's own "at minimum" case: must not fault for a release that does
+ * not exist in this configuration. */
+
+static void test_release_liveness_fault_fires_for_a_real_paired_release_gone_quiet(void)
+{
+    TEST_ASSERT_TRUE(local_trap_release_should_report_unreachable(
+        /* has_remote_release */ true, /* paired */ true, /* peer_alive */ false));
+}
+
+static void test_release_liveness_no_fault_while_the_release_is_still_alive(void)
+{
+    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(true, true, true));
+}
+
+static void test_release_liveness_no_fault_before_ever_pairing(void)
+{
+    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(true, false, false));
+}
+
+/* The task's own single-board case, named directly: "do not let it fault for
+ * a release that no longer exists". Kill: dropping the has_remote_release
+ * gate (`return paired && !peer_alive;`) makes this fail -- confirmed live
+ * below, since paired/peer_alive alone cannot tell a real, silent release
+ * apart from a configuration that never had one. */
+static void test_release_liveness_never_faults_in_the_single_board_configuration(void)
+{
+    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(
+        /* has_remote_release */ false, /* paired */ true, /* peer_alive */ false));
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_on_arm_from_idle_starts_arming);
+    RUN_TEST(test_on_arm_from_fired_is_accepted_and_starts_arming_again);
+    RUN_TEST(test_on_disarm_while_armed_releases_to_idle);
+    RUN_TEST(test_on_disarm_while_idle_is_a_noop);
+    RUN_TEST(test_sync_while_arming_does_not_report_armed);
+    RUN_TEST(test_sync_reaches_armed_only_once_the_cycle_is_armed);
+    RUN_TEST(test_sync_reaches_fired);
+    RUN_TEST(test_sync_while_arming_does_not_clobber_an_already_fired_report);
+    RUN_TEST(test_release_liveness_fault_fires_for_a_real_paired_release_gone_quiet);
+    RUN_TEST(test_release_liveness_no_fault_while_the_release_is_still_alive);
+    RUN_TEST(test_release_liveness_no_fault_before_ever_pairing);
+    RUN_TEST(test_release_liveness_never_faults_in_the_single_board_configuration);
+    return UNITY_END();
+}

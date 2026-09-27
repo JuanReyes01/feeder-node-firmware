@@ -1,0 +1,39 @@
+#include "local_trap.h"
+
+void local_trap_on_arm(trap_cycle_t *cycle)
+{
+    trap_cycle_on_arm_press(cycle);
+}
+
+trap_cycle_disarm_result_t local_trap_on_disarm(trap_cycle_t *cycle)
+{
+    return trap_cycle_on_disarm(cycle);
+}
+
+/* Identical to apps/reader/main.c's own apply_release_state(), which called
+ * this same mapping against a wire byte from a separate release board -- see
+ * that function's own (still accurate) doc comment for the full argument on
+ * why ARMED/FIRED use the unconditional mark_*() report and IDLE/ARMING use
+ * the guarded disarm(). Reused verbatim here against the LOCAL cycle. */
+void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state)
+{
+    switch (cycle_state) {
+    case TRAP_CYCLE_ARMED:
+        station_node_state_mark_armed(node_state);
+        break;
+    case TRAP_CYCLE_FIRED:
+        station_node_state_mark_fired(node_state);
+        break;
+    case TRAP_CYCLE_IDLE:
+    case TRAP_CYCLE_ARMING:
+    default:
+        station_node_state_disarm(node_state);
+        break;
+    }
+}
+
+bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
+                                                    bool peer_alive)
+{
+    return has_remote_release && paired && !peer_alive;
+}

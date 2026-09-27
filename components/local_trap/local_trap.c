@@ -37,3 +37,14 @@ bool local_trap_release_should_report_unreachable(bool has_remote_release, bool 
 {
     return has_remote_release && paired && !peer_alive;
 }
+
+bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
+                                       uint32_t ms_since_angle_change)
+{
+    if (state == TRAP_CYCLE_ARMING || state == TRAP_CYCLE_ARMED) {
+        /* Moving, or holding the trap against its own load. Both need power. */
+        return true;
+    }
+    /* IDLE or FIRED: nothing to hold. Drive only long enough to arrive. */
+    return ms_since_angle_change < LOCAL_TRAP_SETTLE_MS;
+}

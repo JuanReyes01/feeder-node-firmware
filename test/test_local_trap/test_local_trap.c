@@ -165,9 +165,47 @@ static void test_release_liveness_never_faults_in_the_single_board_configuration
         /* has_remote_release */ false, /* paired */ true, /* peer_alive */ false));
 }
 
+/* Kill: return true unconditionally (the bug as shipped -- an angle written
+ * every pass forever), or drop ARMED from the driven set (the trap would go
+ * limp while holding, which is firing). */
+static void test_a_moving_arm_is_driven(void)
+{
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMING, 99999));
+}
+
+static void test_a_holding_arm_is_driven_for_as_long_as_it_holds(void)
+{
+    /* ARMED is the trap wound. Releasing the signal here would drop the net. */
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_ARMED, 99999));
+}
+
+static void test_a_disarmed_arm_is_driven_only_long_enough_to_arrive(void)
+{
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE, 0));
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE,
+                                                       LOCAL_TRAP_SETTLE_MS - 1));
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_IDLE,
+                                                        LOCAL_TRAP_SETTLE_MS));
+}
+
+static void test_a_fired_arm_also_stops_being_driven(void)
+{
+    /* FIRED holds nothing either: the net is already released. */
+    TEST_ASSERT_TRUE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED, 0));
+    TEST_ASSERT_FALSE(local_trap_servo_should_be_driven(TRAP_CYCLE_FIRED,
+                                                        LOCAL_TRAP_SETTLE_MS));
+}
+
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_a_moving_arm_is_driven);
+    RUN_TEST(test_a_holding_arm_is_driven_for_as_long_as_it_holds);
+    RUN_TEST(test_a_disarmed_arm_is_driven_only_long_enough_to_arrive);
+    RUN_TEST(test_a_fired_arm_also_stops_being_driven);
     RUN_TEST(test_on_arm_from_idle_starts_arming);
     RUN_TEST(test_on_arm_from_fired_is_accepted_and_starts_arming_again);
     RUN_TEST(test_on_disarm_while_armed_releases_to_idle);

@@ -47,6 +47,7 @@
 #define LOCAL_TRAP_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "station_proto.h"
 #include "trap_cycle.h"
@@ -79,6 +80,30 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
  * and has since gone quiet (!peer_alive). has_remote_release short-circuits
  * the other two in the single-board build, where there is no peer to lose in
  * the first place -- see this file's own header comment. */
+/* How long the servo keeps being driven after it last had somewhere to go.
+ * Long enough for the arm to actually arrive; short enough that a trap at
+ * rest is not burning current. */
+#define LOCAL_TRAP_SETTLE_MS 700u
+
+/* Should the servo still be driven this pass?
+ *
+ * A servo commanded to a position it cannot quite reach hunts for it forever:
+ * it buzzes, it heats, and it draws current the whole time. Reported on the
+ * bench 2026-09-26 -- "el desarme deja sonando el servo" -- because the main
+ * loop wrote an angle every pass unconditionally, including while IDLE, when
+ * the trap is holding nothing at all.
+ *
+ * While ARMING the arm is moving, and while ARMED it is holding the trap, so
+ * both must be driven. IDLE and FIRED hold nothing: once the arm has had
+ * LOCAL_TRAP_SETTLE_MS to finish travelling, the signal stops and the servo
+ * goes limp and silent. Cutting the drive is also the only way this firmware
+ * can reduce the draw on a pack that has already browned this board out.
+ *
+ * `ms_since_angle_change` is the caller's own clock; this function keeps
+ * none, like every other pure component here. */
+bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
+                                       uint32_t ms_since_angle_change);
+
 bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
                                                     bool peer_alive);
 

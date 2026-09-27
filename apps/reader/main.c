@@ -395,6 +395,11 @@ static cobs_stream_t station_rx_stream;
  * forward declaration for a global variable the way it does for a
  * function. */
 static trap_cycle_t local_cycle;
+/* Kept here rather than inside the loop so the servo's drive survives a pass:
+ * see the tick block for why it is not written unconditionally. */
+static int last_servo_angle = -1;
+static int64_t last_servo_move_us;
+static bool servo_driven;
 #endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
@@ -2477,6 +2482,14 @@ static void update_status_led(void)
 #define LEDC_SPEED_MODE     LEDC_LOW_SPEED_MODE
 #define LEDC_CHANNEL        LEDC_CHANNEL_0
 
+/* Stops driving the servo: no pulses, so it goes limp and silent. The trap
+ * must be holding nothing when this is called -- see
+ * local_trap_servo_should_be_driven() for when that is true. */
+static void servo_release(void)
+{
+    ESP_ERROR_CHECK(ledc_stop(LEDC_SPEED_MODE, LEDC_CHANNEL, 0));
+}
+
 static void servo_write(int angle)
 {
     uint32_t pulse_us = servo_pwm_angle_to_pulse_us(angle, SERVO_MIN_US, SERVO_MAX_US);
@@ -2752,7 +2765,30 @@ void reader_main(void)
          * read a tag and check station_should_attempt_fire() against it --
          * zero passes of lag, not one. */
         trap_cycle_tick(&local_cycle);
-        servo_write(trap_cycle_angle(&local_cycle));
+
+        /* Drive the servo only while it is moving or holding. Writing an
+         * angle every pass regardless -- which is what this did first --
+         * leaves a disarmed servo hunting a position it cannot quite reach:
+         * it buzzes, it heats, and it draws current with nothing to hold.
+         * Reported on the bench 2026-09-26 ("el desarme deja sonando el
+         * servo"). The decision itself is host-tested in components/local_trap;
+         * all this does is keep the clock. */
+        const int servo_angle_now = trap_cycle_angle(&local_cycle);
+        const int64_t now_us = esp_timer_get_time();
+        if (servo_angle_now != last_servo_angle) {
+            last_servo_angle = servo_angle_now;
+            last_servo_move_us = now_us;
+        }
+        if (local_trap_servo_should_be_driven(
+                trap_cycle_state(&local_cycle),
+                (uint32_t)((now_us - last_servo_move_us) / 1000))) {
+            servo_write(servo_angle_now);
+            servo_driven = true;
+        } else if (servo_driven) {
+            servo_release();
+            servo_driven = false;
+        }
+
         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
 #endif
 

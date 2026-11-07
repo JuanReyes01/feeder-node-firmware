@@ -151,7 +151,7 @@ static void test_a_two_part_list_completes_on_the_second_part(void)
     TEST_ASSERT_EQUAL_UINT16(5, target_list_version(&tl));
     TEST_ASSERT_EQUAL_UINT16(TARGET_LIST_FRAME_MAX_TAGS + 3, target_list_count(&tl));
     TEST_ASSERT_TRUE(target_list_contains(&tl, part0));                      /* first tag of part 0 */
-    TEST_ASSERT_TRUE(target_list_contains(&tl, part0 + 26 * TARGET_LIST_TAG_BYTES)); /* last tag of part 0 */
+    TEST_ASSERT_TRUE(target_list_contains(&tl, part0 + (TARGET_LIST_FRAME_MAX_TAGS - 1) * TARGET_LIST_TAG_BYTES)); /* last tag of part 0 */
     TEST_ASSERT_TRUE(target_list_contains(&tl, part1));                      /* first tag of part 1 */
     TEST_ASSERT_TRUE(target_list_contains(&tl, part1 + 2 * TARGET_LIST_TAG_BYTES));  /* last tag of part 1 */
 }
@@ -479,7 +479,7 @@ static void test_version_while_a_reassembly_is_open_still_reports_the_old_commit
 
 /* ---- TARGETS (0x07) reply chunking ----------------------------------------
  * The mirror of this file's own reassembly: GET_TARGETS (0x87) answers with
- * the COMMITTED list, split into SET_TARGETS-shaped frames the same 27-tag
+ * the COMMITTED list, split into SET_TARGETS-shaped frames the same 26-tag
  * ceiling already governs (messages.md's arithmetic, TARGET_LIST_FRAME_MAX_TAGS
  * above). apps/reader/main.c is the only caller; these tests exercise the
  * pure chunking logic that decides, in host-tested C.
@@ -543,7 +543,7 @@ static void test_reply_frame_for_a_deliberately_empty_committed_list_reports_its
     TEST_ASSERT_EQUAL_UINT8(0, count);
 }
 
-/* Boundary: exactly one full frame's worth of tags (27, TARGET_LIST_FRAME_MAX_TAGS)
+/* Boundary: exactly one full frame's worth of tags (26, TARGET_LIST_FRAME_MAX_TAGS)
  * must stay ONE reply frame, not split into a second, empty one.
  *
  * Kill: a ceiling division written as `(count + FRAME_MAX_TAGS) / FRAME_MAX_TAGS`
@@ -572,7 +572,7 @@ static void test_reply_frame_count_for_exactly_27_tags_is_one_frame(void)
 }
 
 /* Boundary: 28 tags -- one past a full frame -- is the first list that MUST
- * split, into a 27-tag frame and a 1-tag frame.
+ * split, into a 26-tag frame and a 1-tag frame.
  *
  * Kill: a plain floor division `count / FRAME_MAX_TAGS` (the other off-by-one
  * direction) reads 1 here instead of 2, and the 28th tag is silently never

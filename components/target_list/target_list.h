@@ -185,18 +185,24 @@
  * component dependency, the same reasoning every sibling component in this
  * codebase gives for its own copy of a wire-pinned number (see reads_batch.h,
  * pending_capture.h). */
-#define TARGET_LIST_WIRE_PAYLOAD_MAX 200
+#define TARGET_LIST_WIRE_PAYLOAD_MAX 191
+
+/* 191, not messages.md's 200: through the gateway a SET_TARGETS or TARGETS
+ * frame travels whole -- its own 9-byte header included -- as the payload of
+ * one ESP-NOW link frame, and LINK_PAYLOAD_MAX is 200 too. A 200-byte station
+ * payload made a 209-byte station frame that link_frame_encode() refused, so
+ * the first 27-tag part of every list longer than 26 was dropped without a
+ * word and the list never arrived (2026-11-07, a 48-tag list resent for
+ * minutes). 200 - 9 = 191 keeps every part inside the link frame. */
 
 /* SET_TARGETS's own header: targets_version(2) + seq(2) + seq_total(2) +
  * count(1) = 7 bytes, messages.md's own arithmetic. */
 #define TARGET_LIST_FRAME_HEADER_BYTES 7
 
-/* (200 - 7) / 7 = 27 -- messages.md's own worked arithmetic, restated here
- * rather than trusted a second time: "the number written here before the
- * widths were pinned and the number the widths produce agree" is exactly
- * messages.md's own argument for why 27 is a consequence, not a constant.
- * Change TARGET_LIST_WIRE_PAYLOAD_MAX or TARGET_LIST_TAG_BYTES and this
- * changes with it. */
+/* (191 - 7) / 7 = 26 (messages.md's original arithmetic gave 27 from a
+ * 200-byte payload; see TARGET_LIST_WIRE_PAYLOAD_MAX above). Change
+ * TARGET_LIST_WIRE_PAYLOAD_MAX or TARGET_LIST_TAG_BYTES and this changes with
+ * it. */
 #define TARGET_LIST_FRAME_MAX_TAGS \
     ((TARGET_LIST_WIRE_PAYLOAD_MAX - TARGET_LIST_FRAME_HEADER_BYTES) / TARGET_LIST_TAG_BYTES)
 
@@ -205,7 +211,7 @@
  * `received_mask` below fits in a single byte with headroom (5 bits used of
  * 8) without this component needing to reach for anything wider. */
 #define TARGET_LIST_MAX_PARTS 5
-#define TARGET_LIST_MAX_TAGS  (TARGET_LIST_MAX_PARTS * TARGET_LIST_FRAME_MAX_TAGS) /* 135 */
+#define TARGET_LIST_MAX_TAGS  (TARGET_LIST_MAX_PARTS * TARGET_LIST_FRAME_MAX_TAGS) /* 130 */
 
 typedef struct {
     uint8_t tag[TARGET_LIST_TAG_BYTES];

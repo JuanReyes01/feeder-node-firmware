@@ -368,6 +368,24 @@ static void test_get_targets_rejects_a_payload_that_should_not_exist(void)
     TEST_ASSERT_FALSE(station_decode_get_targets(stray, sizeof(stray)));
 }
 
+/* ---- RESOLVE_CAPTURE (0x88): empty payload, no answer */
+
+static void test_resolve_capture_accepts_the_stations_own_empty_payload(void)
+{
+    TEST_ASSERT_TRUE(station_decode_resolve_capture(NULL, 0));
+}
+
+static void test_resolve_capture_rejects_a_payload_that_should_not_exist(void)
+{
+    const uint8_t stray[1] = {0x00};
+    TEST_ASSERT_FALSE(station_decode_resolve_capture(stray, sizeof(stray)));
+}
+
+static void test_resolve_capture_has_its_own_message_type(void)
+{
+    TEST_ASSERT_EQUAL_HEX8(0x88, STATION_MSG_RESOLVE_CAPTURE);
+}
+
 /* ---- TARGETS (0x07): identical wire shape to SET_TARGETS, encoded instead
  * of decoded -- SET_TARGETS_A/SET_TARGETS_EMPTY above are reused verbatim as
  * this encoder's own expected output, which is the whole point of mirroring
@@ -1088,6 +1106,9 @@ int main(void)
     RUN_TEST(test_set_targets_rejects_a_payload_shorter_than_its_own_header);
     RUN_TEST(test_get_targets_accepts_the_stations_own_empty_payload);
     RUN_TEST(test_get_targets_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_resolve_capture_accepts_the_stations_own_empty_payload);
+    RUN_TEST(test_resolve_capture_rejects_a_payload_that_should_not_exist);
+    RUN_TEST(test_resolve_capture_has_its_own_message_type);
     RUN_TEST(test_targets_encodes_a_real_single_part_list_matching_set_targets_shape);
     RUN_TEST(test_targets_encodes_a_deliberately_empty_list);
     RUN_TEST(test_targets_refuses_a_buffer_that_does_not_fit);

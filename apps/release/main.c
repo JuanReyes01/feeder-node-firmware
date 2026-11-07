@@ -48,7 +48,9 @@ static const char *TAG = "release";
 
 #define NODE_ID             2
 
+#ifndef SERVO_GPIO
 #define SERVO_GPIO          26
+#endif
 #define SERVO_FREQ_HZ       50
 #define SERVO_PERIOD_US     (1000000 / SERVO_FREQ_HZ)
 #define SERVO_MIN_US        500

@@ -1,4 +1,6 @@
 #include "local_trap.h"
+
+#include <string.h>
 #include "status_led.h"
 
 void local_trap_on_arm(trap_cycle_t *cycle)
@@ -53,7 +55,7 @@ local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
 {
     local_trap_boot_state_t boot = {
         .state = TRAP_CYCLE_IDLE,
-        .angle = TRAP_CYCLE_ANGLE_REST,
+        .angle = trap_cycle_released_angle(),
         .origin = LOCAL_TRAP_BOOT_DEFAULT,
     };
 
@@ -79,7 +81,7 @@ local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
         /* The persisted angle is never used here, corrupt or not: FIRED
          * always parks at ANGLE_FIRED. */
         boot.state = TRAP_CYCLE_FIRED;
-        boot.angle = TRAP_CYCLE_ANGLE_FIRED;
+        boot.angle = trap_cycle_released_angle();
         boot.origin = LOCAL_TRAP_BOOT_RESTORED_FIRED;
         return boot;
 
@@ -146,4 +148,33 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
          * there (status_led.h on STATUS_LED_OFF). */
         return uplink_paired ? STATUS_LED_OFF : STATUS_LED_UNPAIRED;
     }
+}
+
+local_trap_boot_action_t local_trap_boot_action(bool calibrated, bool maintenance,
+                                                local_trap_boot_state_t boot)
+{
+    if (!calibrated || maintenance) {
+        return LOCAL_TRAP_BOOT_STAY;
+    }
+    if (boot.origin == LOCAL_TRAP_BOOT_INTERRUPTED_ARMING) {
+        return LOCAL_TRAP_BOOT_REPORT_INTERRUPTED;
+    }
+    if (boot.state == TRAP_CYCLE_IDLE || boot.state == TRAP_CYCLE_FIRED) {
+        return LOCAL_TRAP_BOOT_ARM;
+    }
+    return LOCAL_TRAP_BOOT_STAY;
+}
+
+bool local_trap_should_rearm(trap_cycle_state_t state, bool maintenance,
+                             uint32_t ms_since_release)
+{
+    return state == TRAP_CYCLE_FIRED && !maintenance &&
+           ms_since_release >= LOCAL_TRAP_REARM_DELAY_MS;
+}
+
+bool local_trap_tag_held_off(bool have_last, const uint8_t *last_tag, const uint8_t *tag,
+                             size_t tag_len, uint32_t ms_since_last_fire)
+{
+    return have_last && ms_since_last_fire < LOCAL_TRAP_SAME_TAG_HOLDOFF_MS &&
+           memcmp(last_tag, tag, tag_len) == 0;
 }

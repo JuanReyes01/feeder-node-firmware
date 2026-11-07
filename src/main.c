@@ -8,12 +8,14 @@
  *   pio run -e reader          -> device 1, the RFID reader
  *   pio run -e release         -> device 2, the servo
  *   pio run -e gateway         -> device 3, the ESP-NOW/USB-serial bridge
+ *   pio run -e calibrate       -> latch calibration over the USB console
  *   pio run -e reader_gateway  -> device 1, station link over the gateway
  *                                  above instead of Wi-Fi or USB-serial
  */
 void reader_main(void);
 void release_main(void);
 void gateway_main(void);
+void calibrate_main(void);
 
 void app_main(void)
 {
@@ -21,6 +23,8 @@ void app_main(void)
     release_main();
 #elif defined(APP_GATEWAY)
     gateway_main();
+#elif defined(APP_CALIBRATE)
+    calibrate_main();
 #else
     reader_main();
 #endif

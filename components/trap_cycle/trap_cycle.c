@@ -1,5 +1,37 @@
 #include "trap_cycle.h"
 
+static int geometry_rest = TRAP_CYCLE_ANGLE_REST;
+static int geometry_fired = TRAP_CYCLE_ANGLE_FIRED;
+static int geometry_armed = TRAP_CYCLE_ANGLE_ARMED;
+
+static int arm_dir(void)
+{
+    return (geometry_armed >= geometry_rest) ? 1 : -1;
+}
+
+bool trap_cycle_geometry_valid(int released, int armed)
+{
+    int travel = (armed > released) ? (armed - released) : (released - armed);
+    return released >= 0 && released <= 180 && armed >= 0 && armed <= 180 &&
+           travel >= TRAP_CYCLE_GEOMETRY_MIN_TRAVEL_DEG;
+}
+
+bool trap_cycle_set_geometry(int released, int armed)
+{
+    if (!trap_cycle_geometry_valid(released, armed)) {
+        return false;
+    }
+    geometry_rest = released;
+    geometry_fired = released;
+    geometry_armed = armed;
+    return true;
+}
+
+int trap_cycle_released_angle(void)
+{
+    return geometry_rest;
+}
+
 /* Placeholder for a real end-stop. With no feedback the servo simply
  * travels to its mechanical end; wire a limit switch here to stop the
  * arming sweep the moment the arm reaches the wall.
@@ -16,14 +48,13 @@ static int wall_reached(int angle)
 {
     /* "At or past the armed angle", in whichever direction this build sweeps.
      * See TRAP_CYCLE_ARM_DIR for why the direction is not fixed. */
-    return (TRAP_CYCLE_ARM_DIR > 0) ? (angle >= TRAP_CYCLE_ANGLE_ARMED)
-                                    : (angle <= TRAP_CYCLE_ANGLE_ARMED);
+    return (arm_dir() > 0) ? (angle >= geometry_armed) : (angle <= geometry_armed);
 }
 
 void trap_cycle_init(trap_cycle_t *tc)
 {
     tc->state = TRAP_CYCLE_IDLE;
-    tc->angle = TRAP_CYCLE_ANGLE_REST;
+    tc->angle = geometry_rest;
 }
 
 void trap_cycle_on_arm_press(trap_cycle_t *tc)
@@ -49,15 +80,15 @@ void trap_cycle_tick(trap_cycle_t *tc)
         /* Arrived. Relax off the stop before holding: the travel above was
          * the full reach, and what follows is a position the servo can hold
          * without fighting. See TRAP_CYCLE_HOLD_BACKOFF_DEG's own comment. */
-        tc->angle = TRAP_CYCLE_ANGLE_HOLD;
+        tc->angle = geometry_armed - arm_dir() * TRAP_CYCLE_HOLD_BACKOFF_DEG;
         tc->state = TRAP_CYCLE_ARMED;
         return;
     }
 
-    tc->angle += TRAP_CYCLE_ARM_DIR * TRAP_CYCLE_ARM_STEP_DEG;
+    tc->angle += arm_dir() * TRAP_CYCLE_ARM_STEP_DEG;
     if (wall_reached(tc->angle)) {
         /* Never overshoot the armed angle, whichever way we came at it. */
-        tc->angle = TRAP_CYCLE_ANGLE_ARMED;
+        tc->angle = geometry_armed;
     }
 }
 
@@ -66,7 +97,7 @@ trap_cycle_fire_result_t trap_cycle_on_fire(trap_cycle_t *tc)
     if (tc->state != TRAP_CYCLE_ARMED) {
         return TRAP_CYCLE_FIRE_IGNORED;
     }
-    tc->angle = TRAP_CYCLE_ANGLE_FIRED;
+    tc->angle = geometry_fired;
     tc->state = TRAP_CYCLE_FIRED;
     return TRAP_CYCLE_FIRE_RELEASED;
 }
@@ -82,12 +113,12 @@ trap_cycle_disarm_result_t trap_cycle_on_disarm(trap_cycle_t *tc)
          * rest" is still a valid instruction -- see this function's own doc
          * comment. Same target angle a real release uses; state was already
          * IDLE and stays IDLE. */
-        tc->angle = TRAP_CYCLE_ANGLE_FIRED;
+        tc->angle = geometry_fired;
         return TRAP_CYCLE_DISARM_IDLE_DRIVEN;
     }
     /* ARMING or ARMED: same physical motion as a real release, deliberately
      * a different resulting state -- see this file's header comment. */
-    tc->angle = TRAP_CYCLE_ANGLE_FIRED;
+    tc->angle = geometry_fired;
     tc->state = TRAP_CYCLE_IDLE;
     return TRAP_CYCLE_DISARM_RELEASED;
 }

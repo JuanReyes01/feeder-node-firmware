@@ -90,7 +90,7 @@
  * 3.3 describes -- "a feeding animal produces dozens of reads per visit; the
  * node collapses them into one visit event". This change is the other half
  * of that same design rule: the raw record underneath it, one line per
- * read, on the reader's own SD card. See sd_card_init()/sd_record_append()
+ * read, on the reader's own SD card. See sd_try_mount()/sd_record_append()
  * below and components/sd_record's own header comment for the format and
  * the argument for it.
  *
@@ -124,6 +124,7 @@
 #include "driver/uart.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -134,6 +135,7 @@
 
 #include "cobs.h"
 #include "hello_announce.h"
+#include "node_identity.h"
 #include "link_frame.h"
 #include "local_trap.h"
 #include "pcf8523.h"
@@ -167,11 +169,28 @@
  * shares its mapping with this build through local_trap.h. */
 #ifdef READER_LOCAL_SERVO
 #include "driver/ledc.h"
+#include "trap_calibration.h"
 #endif /* READER_LOCAL_SERVO */
 
 static const char *TAG = "reader";
 
-#define NODE_ID          1
+/* Who this trap is on the station link: taken from the board's own MAC at boot
+ * (components/node_identity), so every trap runs the same firmware and
+ * introduces itself. A bench build can still force one with -DTRAP_NODE_ID
+ * (not -DNODE_ID: every app is compiled into every image, and
+ * apps/release/main.c defines its own NODE_ID). */
+static uint16_t self_node_id;
+
+static void choose_node_id(void)
+{
+#ifdef TRAP_NODE_ID
+    self_node_id = TRAP_NODE_ID;
+#else
+    uint8_t mac[NODE_IDENTITY_MAC_BYTES];
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    self_node_id = node_identity_from_mac(mac);
+#endif
+}
 
 #ifndef READER_LOCAL_SERVO
 /* A bird at the feeder produces dozens of reads. Fire once, then hold off.
@@ -379,7 +398,7 @@ static hello_announce_t hello;
  * trust", never as a reason to loop, wait, or fail this boot outright.
  * messages.md: "a node never depends on the station to be safe" -- this
  * extends the same rule to NVS: nothing about a HELLO this node cannot yet
- * even construct may delay reader_uart_init(), sd_card_init(), or anything
+ * even construct may delay reader_uart_init(), sd_try_mount(), or anything
  * else this function runs after it returns. A boot_count of 1 reported on
  * every boot because this NVS partition can never be written is a real,
  * visible degradation (the station would see boot 1 forever and could not
@@ -433,6 +452,11 @@ static cobs_stream_t station_rx_stream;
  * forward declaration for a global variable the way it does for a
  * function. */
 static trap_cycle_t local_cycle;
+/* False only in a TRAP_REQUIRE_CALIBRATION build with no calibration stored:
+ * the angles would be guesses, and guessing at a servo is what cost two of
+ * them (docs/pending.md). The feeder keeps reading tags; the servo is never
+ * driven and ARM is refused. */
+static bool trap_calibrated = true;
 /* Kept here rather than inside the loop so the servo's drive survives a pass:
  * see the tick block for why it is not written unconditionally. */
 static int last_servo_angle = -1;
@@ -463,8 +487,32 @@ static int64_t last_command_us;
  * every reboot: the trap releases, in silence, even though the mechanism's
  * own latch (local_trap_servo_should_be_driven()'s own comment) would
  * otherwise have held it completely untouched. */
-#define TRAP_STATE_NVS_NAMESPACE "trapstate"
 #define TRAP_STATE_NVS_KEY_STATE "state"
+#define TRAP_STATE_NVS_KEY_MAINTENANCE "maint"
+
+/* Always armed (components/local_trap). DISARM sets maintenance, persisted so
+ * a reboot does not re-arm a trap someone is working on; ARM clears it. */
+static bool maintenance_disarmed;
+static int64_t released_at_us;
+static int64_t boot_arm_at_us = -1;
+static bool report_interrupted_arm;
+static bool have_last_fired_tag;
+static uint8_t last_fired_tag[RFID_TAG_BYTES];
+static int64_t last_fired_us;
+
+static void set_maintenance(bool on)
+{
+    maintenance_disarmed = on;
+    nvs_handle_t handle;
+    if (nvs_open(TRAP_STATE_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        ESP_LOGW(TAG, "trap: maintenance flag not persisted");
+        return;
+    }
+    if (nvs_set_u8(handle, TRAP_STATE_NVS_KEY_MAINTENANCE, on ? 1 : 0) == ESP_OK) {
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
 #define TRAP_STATE_NVS_KEY_ANGLE "angle"
 
 /* Persists local_cycle's own (state, angle) -- call only when the state has
@@ -560,6 +608,25 @@ static void nvs_flash_init_for_trap_restore(void)
     ESP_ERROR_CHECK(err);
 }
 
+/* This trap's measured angles, if apps/calibrate has stored any. Must run
+ * before restore_trap_state_from_nvs(): the boot state's rest angle comes from
+ * the geometry this sets. */
+static void load_trap_calibration(void)
+{
+    int released;
+    int armed;
+    if (trap_calibration_load(&released, &armed)) {
+        trap_cycle_set_geometry(released, armed);
+        ESP_LOGI(TAG, "trap: calibrated, released %d, armed %d", released, armed);
+        return;
+    }
+#ifdef TRAP_REQUIRE_CALIBRATION
+    trap_calibrated = false;
+    ESP_LOGW(TAG, "trap: NOT calibrated, servo stays off and ARM is refused -- "
+                  "flash [env:calibrate] with the latch mounted");
+#endif
+}
+
 /* Reads whatever this board persisted before its last reboot, if anything,
  * and decides -- via the host-tested local_trap_restore_boot_state() -- what
  * local_cycle should boot into. Called once, here, BEFORE servo_init() parks
@@ -587,6 +654,10 @@ static void restore_trap_state_from_nvs(void)
     if (open_err == ESP_OK) {
         esp_err_t state_err = nvs_get_u8(handle, TRAP_STATE_NVS_KEY_STATE, &stored_state);
         esp_err_t angle_err = nvs_get_i32(handle, TRAP_STATE_NVS_KEY_ANGLE, &stored_angle);
+        uint8_t stored_maintenance = 0;
+        if (nvs_get_u8(handle, TRAP_STATE_NVS_KEY_MAINTENANCE, &stored_maintenance) == ESP_OK) {
+            maintenance_disarmed = stored_maintenance != 0;
+        }
         nvs_close(handle);
         have_persisted = (state_err == ESP_OK && angle_err == ESP_OK);
         if (!have_persisted) {
@@ -598,11 +669,35 @@ static void restore_trap_state_from_nvs(void)
                  esp_err_to_name(open_err));
     }
 
+    if (!trap_calibrated) {
+        have_persisted = false; /* a saved angle means nothing without its calibration */
+    }
+
     local_trap_boot_state_t boot = local_trap_restore_boot_state(
         have_persisted, (trap_cycle_state_t)stored_state, (int)stored_angle);
 
     local_cycle.state = boot.state;
     local_cycle.angle = boot.angle;
+
+    switch (local_trap_boot_action(trap_calibrated, maintenance_disarmed, boot)) {
+    case LOCAL_TRAP_BOOT_ARM:
+        /* A few seconds in, once Wi-Fi and the reader are up, so the servo's
+         * surge does not land on top of the radio's. */
+        boot_arm_at_us = 4000000;
+        ESP_LOGI(TAG, "trap: always armed -- arming on its own shortly");
+        break;
+    case LOCAL_TRAP_BOOT_REPORT_INTERRUPTED:
+        report_interrupted_arm = true;
+        ESP_LOGW(TAG, "trap: the last boot reset while arming -- NOT retrying on its own "
+                      "(check the servo supply); ARM from the station tries again");
+        break;
+    case LOCAL_TRAP_BOOT_STAY:
+    default:
+        if (maintenance_disarmed) {
+            ESP_LOGI(TAG, "trap: disarmed for maintenance, waiting for ARM");
+        }
+        break;
+    }
 
     /* "state is reported, never assumed" is this project's own rule
      * (docs/protocol/messages.md) -- a restored ARMED is the one exception
@@ -871,7 +966,7 @@ static uint16_t send_station_frame(uint8_t msg_type, uint8_t flags, const uint8_
     const uint16_t msg_id = station_msg_id_seq_next(&station_msg_ids);
     const link_frame_t frame = {
         .msg_type = msg_type,
-        .node_id = NODE_ID,
+        .node_id = self_node_id,
         .msg_id = msg_id,
         .flags = flags,
         .hops = 0,
@@ -933,6 +1028,23 @@ static uint16_t send_station_frame(uint8_t msg_type, uint8_t flags, const uint8_
 #define RTC_I2C_ADDR        0x68
 #define RTC_I2C_HZ          100000
 #define RTC_I2C_TIMEOUT_MS  100
+/* While the chip is missing it is looked for once per RTC_RETRY_PERIOD_US,
+ * each look allowed RTC_RETRY_TIMEOUT_MS: a probe on a healthy bus takes
+ * about 0.1 ms, and a stuck one used to hold the main loop -- and so a fire
+ * -- for the full RTC_I2C_TIMEOUT_MS every heartbeat (7 nov). */
+#define RTC_RETRY_PERIOD_US  (60LL * 1000000LL)
+#define RTC_RETRY_TIMEOUT_MS 10
+
+/* Control_3: PM[2:0] in bits 7:5, BLF (battery low) in bit 2. PM comes out
+ * of a power-on reset as 111, battery switch-over OFF, so the coin cell is
+ * never used and the time is lost whenever the 3V rail drops, CR1220 or
+ * not. 000 turns switch-over (standard mode) and battery-low detection on,
+ * the value Adafruit's RTClib writes in adjust(). Seen on Trampa DE90 on
+ * 7 nov with -e featherwing_check: PM=111. */
+#define PCF8523_REG_CONTROL_3 0x02
+#define PCF8523_CONTROL_3_PM_MASK 0xE0
+#define PCF8523_CONTROL_3_BLF 0x04
+#define PCF8523_CONTROL_3_SWITCHOVER_ON 0x00
 
 /* The PCF8523's Seconds register -- the start of the seven-byte block
  * (Seconds..Years) components/pcf8523's pcf8523_regs_t mirrors field for
@@ -955,63 +1067,174 @@ static node_clock_source_t clock_source = NODE_CLOCK_SOURCE_UNSET;
 static uint32_t clock_epoch_at_refresh = 0;
 static int64_t clock_refreshed_at_us = 0;
 
-/* Brings up the I2C bus and probes for the PCF8523. Any failure here --
- * the bus itself, the device handle, or a probe that gets no ACK -- leaves
- * rtc_present false and every clock field this app sends stays honestly
- * unset, the same "no sensing hardware" degradation battery_mv already
- * uses below. A board with the FeatherWing simply not wired yet must not
- * crash; it must report what it actually knows, which is nothing. */
-static void rtc_i2c_init(void)
+/* Bringing up the I2C bus and probing for the PCF8523 (rtc_try_attach()
+ * below). Any failure -- the bus itself, the device handle, or a probe that
+ * gets no ACK -- leaves rtc_present false until a later attempt succeeds,
+ * and every clock field this app sends stays honestly unset meanwhile, the
+ * same "no sensing hardware" degradation battery_mv already uses below. A
+ * board with the FeatherWing simply not wired yet must not crash; it must
+ * report what it actually knows, which is nothing.
+ *
+ * Attempts so far to find the PCF8523 this boot, and how many failed. A
+ * chip that did not answer at boot used to stay "absent" until the next
+ * reset, and set_rtc() then dropped every TIME_SYNC without a word -- the
+ * trap reported "no clock" for as long as it stayed up (7 nov). Now
+ * refresh_rtc() and set_rtc() both come back here while it is missing. */
+static uint32_t rtc_attach_attempts = 0;
+static uint32_t rtc_attach_failures = 0;
+static int64_t rtc_last_attempt_us = 0;
+static bool rtc_battery_low_reported = false;
+
+/* One line per failed attempt, so at most one a minute (RTC_RETRY_PERIOD_US).
+ * The error name tells the two cases apart: ESP_ERR_NOT_FOUND is a NACK
+ * (nothing at 0x68: power, solder, wrong pins), ESP_ERR_TIMEOUT is a bus
+ * that never went idle (SDA held low, missing pull-ups, an unpowered
+ * FeatherWing). */
+static void rtc_note_attach_failure(const char *what, esp_err_t err)
 {
-    const i2c_master_bus_config_t bus_config = {
-        .i2c_port = RTC_I2C_PORT,
-        .sda_io_num = RTC_SDA_GPIO,
-        .scl_io_num = RTC_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = {.enable_internal_pullup = false},
-    };
-    if (i2c_new_master_bus(&bus_config, &rtc_bus) != ESP_OK) {
-        ESP_LOGW(TAG, "RTC: could not initialise the I2C bus -- clock stays unset");
-        return;
+    rtc_attach_failures++;
+    ESP_LOGW(TAG, "RTC: %s (%s), %" PRIu32 " failed attempts -- clock stays unset, next look in %d s",
+             what, esp_err_to_name(err), rtc_attach_failures, (int)(RTC_RETRY_PERIOD_US / 1000000LL));
+}
+
+/* Turns battery switch-over on whenever Control_3 shows it off -- after any
+ * power-on reset of the chip, i.e. after every time both the 3V rail and the
+ * coin cell were gone -- and reports a low or missing coin cell once per
+ * episode (BLF is only measured with battery-low detection on, which the
+ * same write enables). control_3 is the register as just read. */
+static void rtc_check_control_3(uint8_t control_3)
+{
+    if ((control_3 & PCF8523_CONTROL_3_PM_MASK) != PCF8523_CONTROL_3_SWITCHOVER_ON) {
+        const uint8_t buf[2] = {PCF8523_REG_CONTROL_3, PCF8523_CONTROL_3_SWITCHOVER_ON};
+        if (i2c_master_transmit(rtc_dev, buf, sizeof(buf), RTC_I2C_TIMEOUT_MS) == ESP_OK) {
+            ESP_LOGI(TAG, "RTC: battery switch-over was off (Control_3 0x%02X) -- turned on, the coin cell now keeps the time",
+                     control_3);
+        } else {
+            ESP_LOGW(TAG, "RTC: could not turn battery switch-over on (Control_3 0x%02X)", control_3);
+        }
+        return; /* BLF means nothing until detection has been on for a while */
     }
 
-    const i2c_device_config_t dev_config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = RTC_I2C_ADDR,
-        .scl_speed_hz = RTC_I2C_HZ,
-    };
-    if (i2c_master_bus_add_device(rtc_bus, &dev_config, &rtc_dev) != ESP_OK) {
-        ESP_LOGW(TAG, "RTC: could not add the PCF8523 device -- clock stays unset");
-        return;
+    const bool battery_low = (control_3 & PCF8523_CONTROL_3_BLF) != 0;
+    if (battery_low && !rtc_battery_low_reported) {
+        ESP_LOGW(TAG, "RTC: coin cell low or missing (BLF) -- the time is lost the next time the 3V rail drops");
+    }
+    rtc_battery_low_reported = battery_low;
+}
+
+/* Finds the PCF8523, creating the bus and device handles the first time
+ * they are needed and reusing them after that. Safe to call repeatedly:
+ * returns at once when the chip is already known to be there, and while it
+ * is missing touches the bus at most once per RTC_RETRY_PERIOD_US. A look
+ * costs one address byte when the chip answers or NACKs, and at most
+ * RTC_RETRY_TIMEOUT_MS when the bus is stuck (RTC_I2C_TIMEOUT_MS on the
+ * first look at boot, when nothing is waiting on the loop yet). */
+static bool rtc_try_attach(void)
+{
+    if (rtc_present) {
+        return true;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (rtc_attach_attempts > 0 && now_us - rtc_last_attempt_us < RTC_RETRY_PERIOD_US) {
+        return false;
+    }
+    rtc_last_attempt_us = now_us;
+    rtc_attach_attempts++;
+    if (rtc_attach_attempts == 1) {
+        /* The driver warns "GPIO n is not usable, maybe conflict with
+         * others" every time its bus reset re-reserves its own SDA/SCL --
+         * not a conflict. Its errors still print. */
+        esp_log_level_set("i2c.common", ESP_LOG_ERROR);
     }
 
-    if (i2c_master_probe(rtc_bus, RTC_I2C_ADDR, RTC_I2C_TIMEOUT_MS) != ESP_OK) {
-        ESP_LOGW(TAG, "RTC: no PCF8523 answered at 0x%02X -- clock stays unset", RTC_I2C_ADDR);
-        return;
+    esp_err_t err;
+    if (rtc_bus == NULL) {
+        const i2c_master_bus_config_t bus_config = {
+            .i2c_port = RTC_I2C_PORT,
+            .sda_io_num = RTC_SDA_GPIO,
+            .scl_io_num = RTC_SCL_GPIO,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .flags = {.enable_internal_pullup = false},
+        };
+        err = i2c_new_master_bus(&bus_config, &rtc_bus);
+        if (err != ESP_OK) {
+            rtc_bus = NULL;
+            rtc_note_attach_failure("could not initialise the I2C bus", err);
+            return false;
+        }
+    }
+
+    if (rtc_dev == NULL) {
+        const i2c_device_config_t dev_config = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = RTC_I2C_ADDR,
+            .scl_speed_hz = RTC_I2C_HZ,
+        };
+        err = i2c_master_bus_add_device(rtc_bus, &dev_config, &rtc_dev);
+        if (err != ESP_OK) {
+            rtc_dev = NULL;
+            rtc_note_attach_failure("could not add the PCF8523 device", err);
+            return false;
+        }
+    }
+
+    if (rtc_attach_attempts > 1) {
+        /* A reset in the middle of a transaction (a brownout from the servo
+         * surge is the usual one here) can leave the chip holding SDA low;
+         * the bus reset clocks SCL until it lets go. Skipped on the first
+         * attempt of a boot, when nothing has touched the bus yet. */
+        (void)i2c_master_bus_reset(rtc_bus);
+    }
+
+    err = i2c_master_probe(rtc_bus, RTC_I2C_ADDR,
+                           rtc_attach_attempts == 1 ? RTC_I2C_TIMEOUT_MS : RTC_RETRY_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        rtc_note_attach_failure("no PCF8523 answered at 0x68", err);
+        return false;
     }
 
     rtc_present = true;
-    ESP_LOGI(TAG, "RTC: PCF8523 present on SDA=%d SCL=%d", RTC_SDA_GPIO, RTC_SCL_GPIO);
+    if (rtc_attach_failures == 0) {
+        ESP_LOGI(TAG, "RTC: PCF8523 present on SDA=%d SCL=%d", RTC_SDA_GPIO, RTC_SCL_GPIO);
+    } else {
+        ESP_LOGI(TAG, "RTC: PCF8523 answered after %" PRIu32 " failed attempts -- TIME_SYNC applies from now on",
+                 rtc_attach_failures);
+    }
+
+    uint8_t reg = PCF8523_REG_CONTROL_3;
+    uint8_t control_3 = 0;
+    if (i2c_master_transmit_receive(rtc_dev, &reg, 1, &control_3, 1, RTC_I2C_TIMEOUT_MS) == ESP_OK) {
+        rtc_check_control_3(control_3);
+    }
+    return true;
 }
 
-/* Reads the chip's seven registers in one burst transaction and updates the
- * cached clock state. Called from maybe_send_heartbeat()'s own period; see
+/* Reads Control_3 and the chip's seven time registers in one burst
+ * transaction and updates the cached clock state. Called from maybe_send_heartbeat()'s own period; see
  * this file's own clock_source comment for why not more often. */
 static void refresh_rtc(void)
 {
-    if (!rtc_present) {
+    if (!rtc_try_attach()) {
         return;
     }
 
-    uint8_t reg = PCF8523_REG_SECONDS;
+    /* Control_3 (0x02) sits right before Seconds (0x03): one more byte in
+     * the same burst keeps the battery switch-over check free. */
+    uint8_t reg = PCF8523_REG_CONTROL_3;
+    uint8_t burst[1 + sizeof(pcf8523_regs_t)];
     pcf8523_regs_t regs;
-    if (i2c_master_transmit_receive(rtc_dev, &reg, 1, (uint8_t *)&regs, sizeof(regs),
+    if (i2c_master_transmit_receive(rtc_dev, &reg, 1, burst, sizeof(burst),
                                     RTC_I2C_TIMEOUT_MS) != ESP_OK) {
-        ESP_LOGW(TAG, "RTC: I2C read failed -- reporting unset this beat");
+        ESP_LOGW(TAG, "RTC: I2C read failed -- reporting unset this beat, looking for the chip again next beat");
         clock_source = NODE_CLOCK_SOURCE_UNSET;
+        /* Back through rtc_try_attach() next beat, which resets the bus
+         * first in case the chip is the one holding it. */
+        rtc_present = false;
         return;
     }
+    memcpy(&regs, &burst[1], sizeof(regs));
+    rtc_check_control_3(burst[0]);
 
     if (pcf8523_oscillator_stopped(&regs)) {
         /* The chip's own hardware flag: it lost power and its count is not
@@ -1055,7 +1278,15 @@ static bool current_epoch(uint32_t *out)
  * downlink; see service_station_link()'s STATION_MSG_TIME_SYNC case. */
 static bool set_rtc(uint32_t epoch)
 {
-    if (!rtc_present) {
+    if (!rtc_try_attach()) {
+        /* At most once a minute: the station repeats TIME_SYNC every
+         * heartbeat for as long as this node reports no clock. */
+        static int64_t last_drop_log_us = 0;
+        const int64_t now_us = esp_timer_get_time();
+        if (last_drop_log_us == 0 || now_us - last_drop_log_us >= RTC_RETRY_PERIOD_US) {
+            last_drop_log_us = now_us;
+            ESP_LOGW(TAG, "RTC: TIME_SYNC epoch %" PRIu32 " dropped -- no PCF8523 on the bus", epoch);
+        }
         return false;
     }
 
@@ -1342,7 +1573,7 @@ static void send_targets_reply(void)
  * ---- What happens when the card stops answering mid-write --------------
  *
  * A single failed write -- fopen, fwrite, fflush or fsync, any of them --
- * degrades the way rtc_present already does: sd_present latches false, one
+ * degrades the card to absent for the rest of the boot: sd_present latches false, one
  * FAULT is sent (STATION_FAULT_SD_FAILURE), and every following tag read
  * stops trying to write at all. Retrying a failing write on every single
  * read -- and one visit is dozens of reads -- is the exact failure shape
@@ -1421,17 +1652,37 @@ static sdmmc_card_t *sd_card = NULL;
 static FILE *sd_file = NULL;
 static bool sd_present = false;
 
+/* While no card is mounted it is looked for again every SD_RETRY_PERIOD_US,
+ * never within SD_RETRY_QUIET_US of a tag read: an attempt holds the main
+ * loop for ~160 ms (7 nov, card unpowered), and a bird at the antenna must
+ * not wait behind it. Before this, a card that missed the boot -- the trap
+ * powered up with its battery off, 7 nov -- stayed absent until the next
+ * reset. A card that failed a WRITE is not retried: see sd_record_append(). */
+#define SD_RETRY_PERIOD_US (60LL * 1000000LL)
+#define SD_RETRY_QUIET_US (10LL * 1000000LL)
+static bool sd_bus_ready = false;
+static bool sd_write_failed = false;
+static uint32_t sd_mount_attempts = 0;
+static int64_t sd_last_attempt_us = 0;
+
 /* Mounts the card and opens the record file for appending. Any failure here
  * -- the SPI bus, the mount itself, or opening the file -- leaves sd_present
- * false and every tag read from here on is simply not written to the card,
+ * false, until a later attempt succeeds, and every tag read meanwhile is
+ * simply not written to the card,
  * the same "no sensing hardware" degradation this file's RTC and battery
  * reporting already use. A board with no card in the socket, or a card that
  * has failed outright, must not crash: it must keep reading tags and firing
  * the trap, and say honestly (STATION_FAULT_SD_FAILURE, from
  * sd_record_append() the first time a write is actually attempted and
  * fails) that it is not logging them. */
-static void sd_card_init(void)
+static void sd_try_mount(void)
 {
+    if (sd_present || sd_write_failed) {
+        return;
+    }
+    sd_last_attempt_us = esp_timer_get_time();
+    sd_mount_attempts++;
+
     const spi_bus_config_t bus_config = {
         .mosi_io_num = SD_MOSI_GPIO,
         .miso_io_num = SD_MISO_GPIO,
@@ -1443,9 +1694,12 @@ static void sd_card_init(void)
          * FAULT_DETAIL_MAX uses elsewhere in this file. */
         .max_transfer_sz = 4000,
     };
-    if (spi_bus_initialize(SDSPI_DEFAULT_HOST, &bus_config, SDSPI_DEFAULT_DMA) != ESP_OK) {
-        ESP_LOGW(TAG, "SD: could not initialise the SPI bus -- raw record stays absent");
-        return;
+    if (!sd_bus_ready) {
+        if (spi_bus_initialize(SDSPI_DEFAULT_HOST, &bus_config, SDSPI_DEFAULT_DMA) != ESP_OK) {
+            ESP_LOGW(TAG, "SD: could not initialise the SPI bus -- raw record stays absent");
+            return;
+        }
+        sd_bus_ready = true;
     }
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
@@ -1469,8 +1723,10 @@ static void sd_card_init(void)
 
     esp_err_t err = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &sd_card);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SD: no card mounted at %s (%s) -- raw record stays absent",
-                 SD_MOUNT_POINT, esp_err_to_name(err));
+        sd_card = NULL;
+        ESP_LOGW(TAG, "SD: no card mounted at %s (%s), attempt %" PRIu32 " -- raw record stays absent, next look in %d s",
+                 SD_MOUNT_POINT, esp_err_to_name(err), sd_mount_attempts,
+                 (int)(SD_RETRY_PERIOD_US / 1000000LL));
         return;
     }
 
@@ -1482,8 +1738,10 @@ static void sd_card_init(void)
     bool is_new_file = access(SD_RECORD_PATH, F_OK) != 0;
     sd_file = fopen(SD_RECORD_PATH, "a");
     if (sd_file == NULL) {
-        ESP_LOGW(TAG, "SD: card mounted but %s would not open -- raw record stays absent",
-                 SD_RECORD_PATH);
+        ESP_LOGW(TAG, "SD: card mounted but %s would not open -- unmounted, next look in %d s",
+                 SD_RECORD_PATH, (int)(SD_RETRY_PERIOD_US / 1000000LL));
+        esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, sd_card);
+        sd_card = NULL;
         return;
     }
     if (is_new_file) {
@@ -1492,7 +1750,29 @@ static void sd_card_init(void)
     }
 
     sd_present = true;
-    ESP_LOGI(TAG, "SD: card mounted, appending to %s", SD_RECORD_PATH);
+    if (sd_mount_attempts == 1) {
+        ESP_LOGI(TAG, "SD: card mounted, appending to %s", SD_RECORD_PATH);
+    } else {
+        ESP_LOGI(TAG, "SD: card mounted on attempt %" PRIu32 ", appending to %s", sd_mount_attempts,
+                 SD_RECORD_PATH);
+    }
+}
+
+/* Called every main-loop pass; does nothing unless a card is missing, the
+ * retry period has passed, and no tag has been read for SD_RETRY_QUIET_US. */
+static void maybe_retry_sd_mount(void)
+{
+    if (sd_present || sd_write_failed) {
+        return;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - sd_last_attempt_us < SD_RETRY_PERIOD_US) {
+        return;
+    }
+    if (tag_seen_us != 0 && now_us - tag_seen_us < SD_RETRY_QUIET_US) {
+        return;
+    }
+    sd_try_mount();
 }
 
 /* Appends one line for one tag read -- every read the module reports, not
@@ -1538,6 +1818,7 @@ static void sd_record_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_u
         fclose(sd_file);
         sd_file = NULL;
         sd_present = false;
+        sd_write_failed = true;
         send_fault(STATION_FAULT_SD_FAILURE, NULL, 0);
     }
 }
@@ -1926,7 +2207,7 @@ static void forward_disarm_to_release(void)
  * applies to this switch too, not only to the wire codec. */
 static void dispatch_station_frame(const link_frame_t *frame)
 {
-    if (frame->node_id != NODE_ID && frame->node_id != LINK_BROADCAST_NODE_ID) {
+    if (frame->node_id != self_node_id && frame->node_id != LINK_BROADCAST_NODE_ID) {
         return; /* addressed to a different node */
     }
 
@@ -1960,9 +2241,20 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * here: that guard exists to require a person at the trap, and
              * here the "person" is this call itself). Always obeyed: there is
              * no acceptance verdict left to switch on. */
-            apply_local_trap_arm();
-            ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
-                     (int)trap_cycle_state(&local_cycle));
+            if (!trap_calibrated) {
+                /* Code 5 is the one the station treats as a refusal: it
+                 * cancels the pending ARM instead of resending it forever. */
+                static const char reason[] = "sin calibrar";
+                send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, (const uint8_t *)reason,
+                           (uint8_t)(sizeof(reason) - 1));
+                ESP_LOGW(TAG, "ARM downlink refused: this trap is not calibrated");
+            } else {
+                set_maintenance(false);
+                report_interrupted_arm = false;
+                apply_local_trap_arm();
+                ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
+                         (int)trap_cycle_state(&local_cycle));
+            }
 #else
             /* ARM can no longer arm anything: see this file's own
              * header comment -- the servo only winds because a person
@@ -1992,6 +2284,8 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * node_state() below (the main loop's per-tick call) picks up
              * the resulting IDLE/no-op on its very next pass; no separate
              * sync call is needed here. */
+            set_maintenance(true);
+            boot_arm_at_us = -1;
             trap_cycle_disarm_result_t result = apply_local_trap_disarm();
             if (result == TRAP_CYCLE_DISARM_RELEASED) {
                 ESP_LOGI(TAG, "DISARM: released locally, no capture recorded");
@@ -2067,6 +2361,18 @@ static void dispatch_station_frame(const link_frame_t *frame)
          * resends the same bytes. */
         if (station_decode_get_targets(frame->payload, frame->payload_len)) {
             send_targets_reply();
+        }
+    } else if (frame->msg_type == STATION_MSG_RESOLVE_CAPTURE) {
+        /* The operator answered the capture (Capturado / Sin colibri): the
+         * last tag is free to fire again. Only memory changes here, so the
+         * station's second copy of the frame is harmless. */
+        if (station_decode_resolve_capture(frame->payload, frame->payload_len)) {
+#ifdef READER_LOCAL_SERVO
+            if (have_last_fired_tag) {
+                have_last_fired_tag = false;
+                ESP_LOGI(TAG, "capture answered in the app: the last tag can fire the trap again");
+            }
+#endif
         }
     } else if (frame->msg_type == STATION_MSG_TIME_SYNC) {
         station_time_sync_t sync;
@@ -2159,7 +2465,15 @@ static void service_station_link(void)
 /* The module's LED output. It pulses when the module reads a tag, so watching
  * it tells us whether the reader is alive and seeing the animal even when the
  * serial side is misbehaving. Two independent witnesses beat one. */
+#ifndef READER_LED_GPIO
 #define READER_LED_GPIO    4
+#endif
+
+/* The single-board trap's servo signal. Defined here, above SCAN_PINS, because
+ * the scan has to leave this pin alone. */
+#ifndef SERVO_GPIO
+#define SERVO_GPIO         26
+#endif
 
 /* Onboard LED on most ESP32 DevKit v1 boards. Confirmed free before use: not
  * READER_RX_GPIO (14 in the real build), not READER_LED_GPIO (4), not
@@ -2177,6 +2491,9 @@ static void service_station_link(void)
 #define READER_IDLE_MS     50
 
 #define RX_CHUNK           64
+
+/* ~1.1 ms at 19200 8E1; see reader_uart_init(). */
+#define READER_RX_TOUT_SYMBOLS 2
 
 /* Bring-up probe, before the UART takes the pin.
  *
@@ -2276,6 +2593,12 @@ static void scan_for_the_transmitter(void)
 
     for (size_t i = 0; i < sizeof(SCAN_PINS) / sizeof(SCAN_PINS[0]); i++) {
         int pin = SCAN_PINS[i];
+#ifdef READER_LOCAL_SERVO
+        /* gpio_config() would take the pin back from LEDC: see SCAN_PINS. */
+        if (pin == SERVO_GPIO) {
+            continue;
+        }
+#endif
         gpio_config_t io = {
             .pin_bit_mask = 1ULL << pin,
             .mode = GPIO_MODE_INPUT,
@@ -2329,6 +2652,12 @@ static void reader_uart_init(void)
     ESP_ERROR_CHECK(uart_param_config(READER_UART, &config));
     ESP_ERROR_CHECK(uart_set_pin(READER_UART, READER_TX_GPIO, READER_RX_GPIO,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    /* Hand a frame to the ring buffer READER_RX_TOUT_SYMBOLS character
+     * times after its last byte instead of the driver's default 10
+     * (~5.7 ms at 19200 8E1): it sits on the tag -> fire path. A frame
+     * split by a longer gap is harmless -- rfid_frame_feed() is
+     * incremental and keeps its place across reads. */
+    ESP_ERROR_CHECK(uart_set_rx_timeout(READER_UART, READER_RX_TOUT_SYMBOLS));
 }
 
 static void reader_power_on(void)
@@ -2346,10 +2675,37 @@ static void reader_power_on(void)
 
 static volatile uint32_t led_edges = 0;
 
+/* When the module's latest LED pulse started and when its LED last moved,
+ * in esp_timer microseconds truncated to 32 bits: one aligned word each, so
+ * the task reads them without tearing, and deltas stay right across the
+ * ~71 min wrap. Edges closer than LED_BURST_GAP_US belong to one pulse (the
+ * GPIO interrupts on both edges). Used only to measure LED -> frame
+ * latency; nothing decides on it. esp_timer_get_time() is IRAM-safe here
+ * (CONFIG_ESP_TIMER_IN_IRAM=y). */
+#define LED_BURST_GAP_US 300000u
+static volatile uint32_t led_burst_start_us32 = 0;
+static volatile uint32_t led_last_edge_us32 = 0;
+
 static void IRAM_ATTR led_isr(void *arg)
 {
     (void)arg;
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    if (led_edges == 0 || (uint32_t)(now - led_last_edge_us32) > LED_BURST_GAP_US) {
+        led_burst_start_us32 = now;
+    }
+    led_last_edge_us32 = now;
     led_edges++;
+}
+
+/* Milliseconds from the start of the module's latest LED pulse to at_us,
+ * or -1 when the LED has not moved in the 2 s before it. */
+static int32_t led_ms_before(int64_t at_us)
+{
+    const uint32_t at = (uint32_t)at_us;
+    if (led_edges == 0 || (uint32_t)(at - led_last_edge_us32) > 2000000u) {
+        return -1;
+    }
+    return (int32_t)((uint32_t)(at - led_burst_start_us32) / 1000u);
 }
 
 static void watch_reader_led(void)
@@ -2450,7 +2806,6 @@ static void update_status_led(void)
  * angle_to_pulse_us()/servo_write()/the LEDC setup are the same formulas
  * apps/release/main.c already had, proven once in components/servo_pwm
  * (host-tested) rather than carried here as a second, unverified copy. */
-#define SERVO_GPIO          26
 #define SERVO_FREQ_HZ       50
 #define SERVO_PERIOD_US     (1000000 / SERVO_FREQ_HZ)
 #define SERVO_MIN_US        500
@@ -2512,8 +2867,14 @@ static void servo_init(void)
      * the servo here (trap_cycle_init() still always yields IDLE at rest,
      * "regardless of whatever was in memory before"). Not fixed by this
      * change, and not worsened by it either -- see this file's own header
-     * comment on why a mechanical latch, not firmware, is the real fix. */
-    servo_write(TRAP_CYCLE_ANGLE_REST);
+     * comment on why a mechanical latch, not firmware, is the real fix.
+     *
+     * The park goes to the restored angle, not to rest: rest IS the release
+     * position, so parking there would fire a trap restored as ARMED.
+     * Requirement R5. Uncalibrated, nothing is driven at all. */
+    if (trap_calibrated) {
+        servo_write(trap_cycle_angle(&local_cycle));
+    }
 }
 #endif /* READER_LOCAL_SERVO */
 
@@ -2583,17 +2944,22 @@ static void hunt_for_the_transmitter(void)
 }
 #endif
 
-static void log_tag(const uint8_t tag[RFID_TAG_BYTES], uint32_t count)
+static void log_tag(const uint8_t tag[RFID_TAG_BYTES], uint32_t count, int32_t led_to_frame_ms)
 {
     char hex[RFID_TAG_BYTES * 2 + 1];
     for (int i = 0; i < RFID_TAG_BYTES; i++) {
         snprintf(&hex[i * 2], 3, "%02X", tag[i]);
     }
-    ESP_LOGI(TAG, "tag=%s count=%" PRIu32, hex, count);
+    if (led_to_frame_ms < 0) {
+        ESP_LOGI(TAG, "tag=%s count=%" PRIu32 " LED->frame: no LED pulse in the last 2 s", hex, count);
+    } else {
+        ESP_LOGI(TAG, "tag=%s count=%" PRIu32 " LED->frame: %" PRId32 " ms", hex, count, led_to_frame_ms);
+    }
 }
 
 void reader_main(void)
 {
+    choose_node_id();
     /* Must run before anything else touches a log macro: from here on,
      * ESP_LOGx is a no-op so the station link below has UART0 to itself.
      * This also mutes the P0 bring-up diagnostics that follow
@@ -2642,6 +3008,7 @@ void reader_main(void)
      * for trigger_link_init() further down -- see that function's own
      * comment. */
     nvs_flash_init_for_trap_restore();
+    load_trap_calibration();
     restore_trap_state_from_nvs();
     servo_init();
 #endif
@@ -2660,6 +3027,7 @@ void reader_main(void)
 
     ESP_LOGI(TAG, "P0: listening to the reader on GPIO%d, %d baud 8E1",
              READER_RX_GPIO, READER_BAUD);
+    ESP_LOGI(TAG, "this trap is Trampa %04X", (unsigned)self_node_id);
 
     scan_for_the_transmitter();
     reader_power_on();
@@ -2674,8 +3042,8 @@ void reader_main(void)
     watch_reader_led();
     status_led_gpio_init();
     reader_uart_init();
-    rtc_i2c_init();
-    sd_card_init();
+    (void)rtc_try_attach();
+    sd_try_mount();
 
     /* Always NULL: the STA-association netif hook this call used to pass
      * conditionally (station_wifi_create_netif(), removed with the Wi-Fi
@@ -2694,7 +3062,7 @@ void reader_main(void)
      * PC 0x00000000 (esp_netif_receive(), esp_netif_lwip.c:1463, called
      * from wifi_netif.c's wifi_sta_receive()). Keep that failure shape in
      * mind if a netif-based transport is ever added back here. */
-    ESP_ERROR_CHECK(trigger_link_init(NODE_ID, NULL));
+    ESP_ERROR_CHECK(trigger_link_init(self_node_id, NULL));
     /* NVS is only guaranteed initialised after trigger_link_init() above
      * (its own nvs_flash_init() call) -- restoring the target list any
      * earlier would read from a partition that may not have been brought
@@ -2734,6 +3102,7 @@ void reader_main(void)
          * the station uplink's own timer, independent of the trigger link
          * both of them watch. */
         check_reads_batch_timeout();
+        maybe_retry_sd_mount();
 #ifndef READER_LOCAL_SERVO
         maybe_ping_for_release();
 #endif
@@ -2772,6 +3141,26 @@ void reader_main(void)
          * read a tag and check station_should_attempt_fire() against it --
          * zero passes of lag, not one. */
         {
+            const int64_t cycle_now_us = esp_timer_get_time();
+            if (boot_arm_at_us >= 0 && cycle_now_us >= boot_arm_at_us) {
+                boot_arm_at_us = -1;
+                apply_local_trap_arm();
+            }
+            if (trap_calibrated &&
+                local_trap_should_rearm(trap_cycle_state(&local_cycle), maintenance_disarmed,
+                                        (uint32_t)((cycle_now_us - released_at_us) / 1000))) {
+                ESP_LOGI(TAG, "trap: re-arming on its own after the release");
+                apply_local_trap_arm();
+            }
+            if (report_interrupted_arm
+#ifdef STATION_LINK_GATEWAY
+                && gateway_paired
+#endif
+            ) {
+                report_interrupted_arm = false;
+                send_fault(STATION_FAULT_ARM_INTERRUPTED, NULL, 0);
+            }
+
             trap_cycle_state_t before_tick = trap_cycle_state(&local_cycle);
             trap_cycle_tick(&local_cycle);
             /* The only place this file's own ARMING -> ARMED transition
@@ -2803,7 +3192,7 @@ void reader_main(void)
             last_servo_angle = servo_angle_now;
             last_servo_move_us = now_us;
         }
-        if (local_trap_servo_should_be_driven(
+        if (trap_calibrated && local_trap_servo_should_be_driven(
                 trap_cycle_state(&local_cycle),
                 (uint32_t)((now_us - last_servo_move_us) / 1000),
                 (uint32_t)((now_us - last_command_us) / 1000))) {
@@ -2836,8 +3225,25 @@ void reader_main(void)
         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
 #endif
 
-        int len = uart_read_bytes(READER_UART, chunk, sizeof(chunk),
-                                  pdMS_TO_TICKS(READER_IDLE_MS));
+        /* Block for the first byte only, then take whatever else is already
+         * buffered. Asking for sizeof(chunk) at once made uart_read_bytes()
+         * wait a further READER_IDLE_MS after every frame for bytes that
+         * never came (its timeout applies per ring-buffer receive, IDF
+         * 6.0.1), and those 50 ms sat between the frame and the servo. The
+         * line is still called quiet only after READER_IDLE_MS with nothing
+         * at all. */
+        int len = uart_read_bytes(READER_UART, chunk, 1, pdMS_TO_TICKS(READER_IDLE_MS));
+        if (len > 0) {
+            size_t buffered = 0;
+            if (uart_get_buffered_data_len(READER_UART, &buffered) == ESP_OK && buffered > 0) {
+                const size_t room = sizeof(chunk) - 1;
+                int more = uart_read_bytes(READER_UART, chunk + 1,
+                                           buffered < room ? buffered : room, 0);
+                if (more > 0) {
+                    len += more;
+                }
+            }
+        }
         if (len <= 0) {
             /* The line went quiet: drop anything half-assembled so a truncated
              * frame cannot swallow the next one. */
@@ -2860,20 +3266,14 @@ void reader_main(void)
 
         quiet_periods = 0;
 
-        /* P0 is a bring-up phase: show the raw bytes too. If they arrive but
-         * never become a tag, the problem is the baud, the parity or the
-         * device address — and only the raw dump can tell us which. */
-        char hex[RX_CHUNK * 3 + 1];
-        int n = len < RX_CHUNK ? len : RX_CHUNK;
-        for (int i = 0; i < n; i++) {
-            snprintf(&hex[i * 3], 4, "%02X ", chunk[i]);
-        }
-        ESP_LOGI(TAG, "rx %d bytes: %s", len, hex);
-
         for (int i = 0; i < len; i++) {
             if (rfid_frame_feed(&parser, chunk[i], tag)) {
                 tag_seen_us = esp_timer_get_time();
-                log_tag(tag, ++tags);
+                /* Logged below, after the fire decision: a log line on
+                 * UART0 at 115200 busy-waits ~7 ms, and two of them used to
+                 * run before the servo moved. */
+                const uint32_t tag_number = ++tags;
+                const int32_t led_to_frame_ms = led_ms_before(tag_seen_us);
                 reads_today++;
                 /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
                  * own comment for why this is safe on the tag -> fire path
@@ -2915,15 +3315,38 @@ void reader_main(void)
                      * ARMED-only gate already refuses a second fire while
                      * FIRED, which is a stronger, physically-true guard
                      * than a timer ever was. */
-                    if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
+                    const int64_t fire_now_us = esp_timer_get_time();
+                    if (local_trap_tag_held_off(have_last_fired_tag, last_fired_tag, tag,
+                                                RFID_TAG_BYTES,
+                                                (uint32_t)((fire_now_us - last_fired_us) / 1000))) {
+                        /* Same bird, still at the antenna since the last release. */
+                        ESP_LOGI(TAG, "not firing: same tag as the last release %" PRId64 " s ago (held until the capture is answered in the app, or %u min)",
+                                 (fire_now_us - last_fired_us) / 1000000,
+                                 (unsigned)(LOCAL_TRAP_SAME_TAG_HOLDOFF_MS / 60000u));
+                    } else if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
                         /* ARMED -> FIRED, guaranteed by RELEASED: always a
                          * real state change, so no before/after guard is
                          * needed here, unlike the tick above. */
+                        memcpy(last_fired_tag, tag, RFID_TAG_BYTES);
+                        have_last_fired_tag = true;
+                        last_fired_us = fire_now_us;
+                        released_at_us = fire_now_us;
+                        /* FIRED is made durable before the servo moves, so a
+                         * brownout from the release surge reboots into
+                         * re-arming instead of believing it is still armed. */
+                        const int64_t nvs_start_us = esp_timer_get_time();
                         persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
+                        const int64_t nvs_end_us = esp_timer_get_time();
                         servo_write(trap_cycle_angle(&local_cycle));
+                        const int64_t pwm_us = esp_timer_get_time();
                         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
                         send_captured(tag);
-                        ESP_LOGI(TAG, "FIRED locally (no station-link round trip)");
+                        /* frame->PWM is this firmware's whole share. The
+                         * servo then sees the new pulse width within one
+                         * 20 ms PWM period, plus its own travel. */
+                        ESP_LOGI(TAG, "FIRED locally: frame->PWM %" PRId64 " us (NVS %" PRId64 " us), LED->frame %" PRId32 " ms%s",
+                                 pwm_us - tag_seen_us, nvs_end_us - nvs_start_us, led_to_frame_ms,
+                                 led_to_frame_ms < 0 ? " (no LED pulse seen)" : "");
                     }
 #else
                     /* FIRE is sent here, at most -- never a CAPTURED. Whether
@@ -2943,6 +3366,7 @@ void reader_main(void)
                  * line, target or not, armed or not, but never at the cost
                  * of delaying FIRE. See sd_record_append()'s own section
                  * header comment for the full argument. */
+                log_tag(tag, tag_number, led_to_frame_ms);
                 sd_record_append(tag, read_epoch, read_epoch_trustworthy);
 
                 /* Same call site as sd_record_append() just above, and for
@@ -2974,5 +3398,16 @@ void reader_main(void)
                 }
             }
         }
+
+        /* P0 is a bring-up phase: show the raw bytes too. If they arrive but
+         * never become a tag, the problem is the baud, the parity or the
+         * device address -- and only the raw dump can tell us which. After
+         * the chunk is parsed, so it never delays a fire. */
+        char hex[RX_CHUNK * 3 + 1];
+        int n = len < RX_CHUNK ? len : RX_CHUNK;
+        for (int i = 0; i < n; i++) {
+            snprintf(&hex[i * 3], 4, "%02X ", chunk[i]);
+        }
+        ESP_LOGI(TAG, "rx %d bytes: %s", len, hex);
     }
 }

@@ -18,7 +18,54 @@
 #include "trap_cycle.h"
 
 void setUp(void) {}
-void tearDown(void) {}
+void tearDown(void)
+{
+    /* The geometry is file-level state: one test's calibration must not leak. */
+    trap_cycle_set_geometry(TRAP_CYCLE_ANGLE_REST, TRAP_CYCLE_ANGLE_ARMED);
+}
+
+/* ---- Runtime geometry ------------------------------------------------- */
+
+static void run_full_cycle(int released, int armed)
+{
+    trap_cycle_t tc;
+    TEST_ASSERT_TRUE(trap_cycle_set_geometry(released, armed));
+    TEST_ASSERT_EQUAL_INT(released, trap_cycle_released_angle());
+    trap_cycle_init(&tc);
+    TEST_ASSERT_EQUAL_INT(released, trap_cycle_angle(&tc));
+
+    trap_cycle_on_arm_press(&tc);
+    int ticks = 0;
+    while (trap_cycle_state(&tc) != TRAP_CYCLE_ARMED && ticks++ < 400) {
+        trap_cycle_tick(&tc);
+    }
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_ARMED, trap_cycle_state(&tc));
+    TEST_ASSERT_EQUAL_INT(armed, trap_cycle_angle(&tc));
+
+    TEST_ASSERT_EQUAL_INT(TRAP_CYCLE_FIRE_RELEASED, trap_cycle_on_fire(&tc));
+    TEST_ASSERT_EQUAL_INT(released, trap_cycle_angle(&tc));
+}
+
+/* Kill: a sweep direction still taken from the build's macros walks away from
+ * the armed angle whenever the calibration points the other way. */
+static void test_calibrated_cycle_sweeps_up(void)
+{
+    run_full_cycle(30, 64);
+}
+
+static void test_calibrated_cycle_sweeps_down(void)
+{
+    run_full_cycle(64, 30);
+}
+
+static void test_invalid_geometry_is_refused_and_changes_nothing(void)
+{
+    TEST_ASSERT_TRUE(trap_cycle_set_geometry(40, 60));
+    TEST_ASSERT_FALSE(trap_cycle_set_geometry(30, 30 + TRAP_CYCLE_GEOMETRY_MIN_TRAVEL_DEG - 1));
+    TEST_ASSERT_FALSE(trap_cycle_set_geometry(-1, 60));
+    TEST_ASSERT_FALSE(trap_cycle_set_geometry(60, 181));
+    TEST_ASSERT_EQUAL_INT(40, trap_cycle_released_angle());
+}
 
 /* ---- Starting state --------------------------------------------------- */
 
@@ -502,5 +549,8 @@ int main(void)
     RUN_TEST(test_disarm_while_armed_releases_to_idle_not_fired);
     RUN_TEST(test_disarm_while_fired_is_a_noop);
     RUN_TEST(test_reboot_mid_arm_loses_the_wind_and_reports_idle_at_rest);
+    RUN_TEST(test_calibrated_cycle_sweeps_up);
+    RUN_TEST(test_calibrated_cycle_sweeps_down);
+    RUN_TEST(test_invalid_geometry_is_refused_and_changes_nothing);
     return UNITY_END();
 }

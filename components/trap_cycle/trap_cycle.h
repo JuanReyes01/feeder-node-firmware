@@ -45,6 +45,7 @@
 #ifndef TRAP_CYCLE_H
 #define TRAP_CYCLE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Trap geometry, in degrees.
@@ -147,6 +148,23 @@
  * parameter -- so this is documentation for the caller, not something this
  * file enforces. Unchanged from the prototype. */
 #define TRAP_CYCLE_TICK_MS 20
+
+/* Runtime geometry: a calibrated trap's measured angles (components/
+ * trap_calibration) replace the build defaults above for the whole cycle. The
+ * sweep direction follows from the two angles. Until this is called, the
+ * cycle uses the build defaults. One servo per board, so this is file-level
+ * state in trap_cycle.c rather than a field every caller has to carry. */
+#define TRAP_CYCLE_GEOMETRY_MIN_TRAVEL_DEG 5
+
+/* Both in [0, 180] and at least TRAP_CYCLE_GEOMETRY_MIN_TRAVEL_DEG apart. */
+bool trap_cycle_geometry_valid(int released, int armed);
+
+/* Returns false and changes nothing if the pair is not valid. Call before
+ * trap_cycle_init(). */
+bool trap_cycle_set_geometry(int released, int armed);
+
+/* The angle IDLE and FIRED rest at under the current geometry. */
+int trap_cycle_released_angle(void);
 
 typedef enum {
     TRAP_CYCLE_IDLE = 0, /* resting, not armed                          */

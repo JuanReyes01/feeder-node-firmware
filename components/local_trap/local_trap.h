@@ -47,6 +47,7 @@
 #define LOCAL_TRAP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "station_proto.h"
@@ -255,5 +256,42 @@ typedef struct {
 local_trap_boot_state_t local_trap_restore_boot_state(bool have_persisted,
                                                        trap_cycle_state_t persisted_state,
                                                        int persisted_angle);
+
+/* ---- Always armed (2026-11-06) ----------------------------------------------
+ * Being armed costs nothing: the latch holds with the servo unpowered. So the
+ * trap arms itself at boot, and a release is followed by an automatic re-arm
+ * after LOCAL_TRAP_REARM_DELAY_MS, long enough for the ring to leave the wire.
+ * A person only steps in to put the ring back. DISARM is for maintenance and
+ * survives a reboot until the next ARM.
+ *
+ * After a release, the same tag cannot fire again until the operator
+ * answers the capture in the app (RESOLVE_CAPTURE, 2026-11-07): a bird held
+ * in the net next to the antenna would otherwise cycle the servo over and
+ * over. LOCAL_TRAP_SAME_TAG_HOLDOFF_MS is the fallback when nobody answers,
+ * so a bird that got away can still be caught on an unattended trap. */
+#ifndef LOCAL_TRAP_REARM_DELAY_MS
+#define LOCAL_TRAP_REARM_DELAY_MS 5000u
+#endif
+#ifndef LOCAL_TRAP_SAME_TAG_HOLDOFF_MS
+#define LOCAL_TRAP_SAME_TAG_HOLDOFF_MS (10u * 60u * 1000u)
+#endif
+
+typedef enum {
+    LOCAL_TRAP_BOOT_STAY = 0,           /* keep what was restored            */
+    LOCAL_TRAP_BOOT_ARM,                /* start arming                      */
+    LOCAL_TRAP_BOOT_REPORT_INTERRUPTED, /* stay released, tell the station   */
+} local_trap_boot_action_t;
+
+/* What to do once the board is up. An arming sweep cut short by a reset is
+ * not retried on its own: if the servo is what resets the board, retrying
+ * would loop forever. */
+local_trap_boot_action_t local_trap_boot_action(bool calibrated, bool maintenance,
+                                                local_trap_boot_state_t boot);
+
+bool local_trap_should_rearm(trap_cycle_state_t state, bool maintenance,
+                             uint32_t ms_since_release);
+
+bool local_trap_tag_held_off(bool have_last, const uint8_t *last_tag, const uint8_t *tag,
+                             size_t tag_len, uint32_t ms_since_last_fire);
 
 #endif /* LOCAL_TRAP_H */

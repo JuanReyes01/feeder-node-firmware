@@ -51,6 +51,12 @@
  * See station_decode_get_targets() and station_encode_targets() further
  * down. */
 #define STATION_MSG_GET_TARGETS 0x87
+/* Added 2026-11-07: "--", empty payload, no answer. The operator answered
+ * the capture in the app (Capturado / Sin colibri), so the trap forgets the
+ * tag it last fired on and that bird can fire it again on its next visit,
+ * instead of waiting out LOCAL_TRAP_SAME_TAG_HOLDOFF_MS. See
+ * station_decode_resolve_capture(). */
+#define STATION_MSG_RESOLVE_CAPTURE 0x88
 
 /* messages.md lists 0x7F ACK under BOTH the uplink and downlink catalogues,
  * identical payload shape either way: a node ACKs a downlink command it was
@@ -210,6 +216,12 @@
  * apps/reader/main.c's own header comment. Not renumbered, same reasoning as
  * (7) and (8) above. */
 #define STATION_FAULT_ARM_EXPIRY_UNVERIFIABLE 9
+
+/* The board restarted while the servo was sweeping to armed (2026-11-06). Sent
+ * once after the next boot, which then stays released instead of trying again:
+ * an always-armed trap whose servo browns out the board would otherwise arm,
+ * reset and arm forever, reading nothing. Almost always the servo's supply. */
+#define STATION_FAULT_ARM_INTERRUPTED         10
 
 /* ---- Uplink: HELLO (0x01) -------------------------------------------------
  * Field order and widths, messages.md: fw_version[3], app(1),
@@ -455,6 +467,12 @@ bool station_decode_set_targets(const uint8_t *payload, size_t len, station_set_
  * station_decode_disarm() is: host-tested here, rather than an inline length
  * check living untested in apps/reader. */
 bool station_decode_get_targets(const uint8_t *payload, size_t len);
+
+/* ---- Downlink: RESOLVE_CAPTURE (0x88) -------------------------------------
+ * Payload "--", empty, and nothing answers it: the station sends it twice
+ * and a repeat only clears the same memory again. Decoded like GET_TARGETS:
+ * the only way to be wrong is a frame claiming payload bytes. */
+bool station_decode_resolve_capture(const uint8_t *payload, size_t len);
 
 /* ---- Uplink: TARGETS (0x07) -----------------------------------------------
  * Field order, messages.md: identical to SET_TARGETS's own -- targets_version

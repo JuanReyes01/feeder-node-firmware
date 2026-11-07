@@ -428,6 +428,64 @@ static void test_restore_idle_stays_idle_at_rest(void)
     TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_DEFAULT, boot.origin);
 }
 
+/* ---- Always armed (2026-11-06) ------------------------------------------- */
+
+static local_trap_boot_state_t boot_of(trap_cycle_state_t state, local_trap_boot_origin_t origin)
+{
+    local_trap_boot_state_t boot = {.state = state, .angle = 90, .origin = origin};
+    return boot;
+}
+
+static void test_a_calibrated_trap_arms_itself_at_boot(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_ARM,
+                      local_trap_boot_action(true, false, boot_of(TRAP_CYCLE_IDLE, LOCAL_TRAP_BOOT_DEFAULT)));
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_ARM,
+                      local_trap_boot_action(true, false, boot_of(TRAP_CYCLE_FIRED, LOCAL_TRAP_BOOT_RESTORED_FIRED)));
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_STAY,
+                      local_trap_boot_action(true, false, boot_of(TRAP_CYCLE_ARMED, LOCAL_TRAP_BOOT_RESTORED_ARMED)));
+}
+
+static void test_an_uncalibrated_or_maintenance_trap_does_not_arm_at_boot(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_STAY,
+                      local_trap_boot_action(false, false, boot_of(TRAP_CYCLE_IDLE, LOCAL_TRAP_BOOT_DEFAULT)));
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_STAY,
+                      local_trap_boot_action(true, true, boot_of(TRAP_CYCLE_IDLE, LOCAL_TRAP_BOOT_DEFAULT)));
+}
+
+/* Kill: retrying here is an endless arm-reset loop when the servo resets the board. */
+static void test_a_reset_while_arming_is_reported_not_retried(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_TRAP_BOOT_REPORT_INTERRUPTED,
+                      local_trap_boot_action(true, false,
+                                             boot_of(TRAP_CYCLE_IDLE, LOCAL_TRAP_BOOT_INTERRUPTED_ARMING)));
+}
+
+static void test_a_release_re_arms_after_the_delay(void)
+{
+    TEST_ASSERT_FALSE(local_trap_should_rearm(TRAP_CYCLE_FIRED, false, LOCAL_TRAP_REARM_DELAY_MS - 1));
+    TEST_ASSERT_TRUE(local_trap_should_rearm(TRAP_CYCLE_FIRED, false, LOCAL_TRAP_REARM_DELAY_MS));
+}
+
+static void test_maintenance_and_other_states_never_re_arm(void)
+{
+    TEST_ASSERT_FALSE(local_trap_should_rearm(TRAP_CYCLE_FIRED, true, 60000));
+    TEST_ASSERT_FALSE(local_trap_should_rearm(TRAP_CYCLE_IDLE, false, 60000));
+    TEST_ASSERT_FALSE(local_trap_should_rearm(TRAP_CYCLE_ARMED, false, 60000));
+    TEST_ASSERT_FALSE(local_trap_should_rearm(TRAP_CYCLE_ARMING, false, 60000));
+}
+
+static void test_the_same_tag_is_held_off_for_a_while_others_are_not(void)
+{
+    const uint8_t a[7] = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06};
+    const uint8_t b[7] = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x07};
+    TEST_ASSERT_FALSE(local_trap_tag_held_off(false, a, a, 7, 0));
+    TEST_ASSERT_TRUE(local_trap_tag_held_off(true, a, a, 7, LOCAL_TRAP_SAME_TAG_HOLDOFF_MS - 1));
+    TEST_ASSERT_FALSE(local_trap_tag_held_off(true, a, a, 7, LOCAL_TRAP_SAME_TAG_HOLDOFF_MS));
+    TEST_ASSERT_FALSE(local_trap_tag_held_off(true, a, b, 7, 0));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -462,5 +520,11 @@ int main(void)
     RUN_TEST(test_restore_fired_ignores_the_persisted_angle_and_uses_angle_fired);
     RUN_TEST(test_restore_arming_is_not_restored_as_armed);
     RUN_TEST(test_restore_idle_stays_idle_at_rest);
+    RUN_TEST(test_a_calibrated_trap_arms_itself_at_boot);
+    RUN_TEST(test_an_uncalibrated_or_maintenance_trap_does_not_arm_at_boot);
+    RUN_TEST(test_a_reset_while_arming_is_reported_not_retried);
+    RUN_TEST(test_a_release_re_arms_after_the_delay);
+    RUN_TEST(test_maintenance_and_other_states_never_re_arm);
+    RUN_TEST(test_the_same_tag_is_held_off_for_a_while_others_are_not);
     return UNITY_END();
 }

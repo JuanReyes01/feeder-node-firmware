@@ -174,6 +174,13 @@ bool station_decode_get_targets(const uint8_t *payload, size_t len)
     return len == 0;
 }
 
+bool station_decode_resolve_capture(const uint8_t *payload, size_t len)
+{
+    (void)payload;
+    /* messages.md: RESOLVE_CAPTURE's payload is "--". */
+    return len == 0;
+}
+
 size_t station_encode_targets(const station_set_targets_t *part, uint8_t *out, size_t out_cap)
 {
     if (part->count != 0 && part->tags == NULL) {

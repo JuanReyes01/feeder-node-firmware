@@ -43,7 +43,10 @@ esp_err_t trigger_link_init(uint16_t node_id, void (*before_wifi_init)(void))
 {
     own_node_id = node_id;
 
-    rx_queue = xQueueCreate(8, sizeof(trigger_link_rx_t));
+    /* Deep enough for a burst (a two-part list, a GET_TARGETS, an ACK)
+     * arriving while the receiving task is busy: a frame that finds the
+     * queue full is dropped without a trace. */
+    rx_queue = xQueueCreate(24, sizeof(trigger_link_rx_t));
     if (rx_queue == NULL) {
         return ESP_ERR_NO_MEM;
     }

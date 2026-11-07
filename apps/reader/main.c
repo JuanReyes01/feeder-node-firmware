@@ -128,6 +128,7 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "nvs.h"
@@ -473,6 +474,15 @@ static bool servo_driven;
  * holding its own boot-restored position for one settle window is no
  * different from any other freshly-asserted position. */
 static int64_t last_command_us;
+
+/* trap_cycle_tick() moves the arm one TRAP_CYCLE_ARM_STEP_DEG per call, so
+ * how often it runs sets the arm speed. On this board it always ran once per
+ * loop pass, and a pass took the 50 ms UART wait: 1 degree per 50 ms is the
+ * speed the trap was tested at (gentler than the component's own 20 ms). The
+ * logic task passes every LOGIC_IDLE_MS or sooner now, so the tick keeps its
+ * own clock at that tested speed. */
+#define READER_ARM_TICK_MS 50
+static int64_t last_cycle_tick_us;
 
 /* NVS: one namespace, two keys -- local_cycle's own (state, angle), the pair
  * local_trap_restore_boot_state() (components/local_trap, host-tested)
@@ -1057,15 +1067,28 @@ static i2c_master_dev_handle_t rtc_dev = NULL;
 static bool rtc_present = false;
 
 /* The clock this node currently trusts, and when it was last confirmed.
- * Refreshed at most once per heartbeat period (refresh_rtc(), called from
- * maybe_send_heartbeat()) rather than on every tag read: an I2C
- * transaction on that path would add latency to
- * ask_the_release_to_fire()'s critical path, which this file's own header
- * comment says must not happen. current_epoch() below extrapolates between
- * refreshes with esp_timer_get_time() instead of touching the bus again. */
+ * Refreshed once per heartbeat period by storage_task (refresh_rtc()), never
+ * on a tag read: I2C belongs to that task alone, so a slow or stuck bus can
+ * never hold up a fire. current_epoch() below extrapolates between refreshes
+ * with esp_timer_get_time() instead of touching the bus. */
 static node_clock_source_t clock_source = NODE_CLOCK_SOURCE_UNSET;
 static uint32_t clock_epoch_at_refresh = 0;
 static int64_t clock_refreshed_at_us = 0;
+
+/* storage_task writes the three fields above and the logic task reads them,
+ * so they change together under this lock, never one without the others. */
+static portMUX_TYPE clock_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void clock_publish(node_clock_source_t source, uint32_t epoch, int64_t at_us)
+{
+    taskENTER_CRITICAL(&clock_mux);
+    clock_source = source;
+    if (source == NODE_CLOCK_SOURCE_RTC) {
+        clock_epoch_at_refresh = epoch;
+        clock_refreshed_at_us = at_us;
+    }
+    taskEXIT_CRITICAL(&clock_mux);
+}
 
 /* Bringing up the I2C bus and probing for the PCF8523 (rtc_try_attach()
  * below). Any failure -- the bus itself, the device handle, or a probe that
@@ -1211,8 +1234,8 @@ static bool rtc_try_attach(void)
 }
 
 /* Reads Control_3 and the chip's seven time registers in one burst
- * transaction and updates the cached clock state. Called from maybe_send_heartbeat()'s own period; see
- * this file's own clock_source comment for why not more often. */
+ * transaction and updates the cached clock state. storage_task only, once per
+ * heartbeat period; see this file's own clock_source comment. */
 static void refresh_rtc(void)
 {
     if (!rtc_try_attach()) {
@@ -1227,7 +1250,7 @@ static void refresh_rtc(void)
     if (i2c_master_transmit_receive(rtc_dev, &reg, 1, burst, sizeof(burst),
                                     RTC_I2C_TIMEOUT_MS) != ESP_OK) {
         ESP_LOGW(TAG, "RTC: I2C read failed -- reporting unset this beat, looking for the chip again next beat");
-        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        clock_publish(NODE_CLOCK_SOURCE_UNSET, 0, 0);
         /* Back through rtc_try_attach() next beat, which resets the bus
          * first in case the chip is the one holding it. */
         rtc_present = false;
@@ -1239,7 +1262,7 @@ static void refresh_rtc(void)
     if (pcf8523_oscillator_stopped(&regs)) {
         /* The chip's own hardware flag: it lost power and its count is not
          * trustworthy, whatever the bytes happen to read as. */
-        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        clock_publish(NODE_CLOCK_SOURCE_UNSET, 0, 0);
         return;
     }
 
@@ -1248,13 +1271,11 @@ static void refresh_rtc(void)
         /* The rule this whole change exists for: an unset PCF8523 reads
          * back 2000-01-01 every time, and that default is not dressed up
          * as a real timestamp here -- see pcf8523.h's own comment. */
-        clock_source = NODE_CLOCK_SOURCE_UNSET;
+        clock_publish(NODE_CLOCK_SOURCE_UNSET, 0, 0);
         return;
     }
 
-    clock_epoch_at_refresh = epoch;
-    clock_refreshed_at_us = esp_timer_get_time();
-    clock_source = NODE_CLOCK_SOURCE_RTC;
+    clock_publish(NODE_CLOCK_SOURCE_RTC, epoch, esp_timer_get_time());
 }
 
 /* Derives "now" from the last successful refresh_rtc(), extrapolated by
@@ -1263,19 +1284,24 @@ static void refresh_rtc(void)
  * app never invents a reading any more than components/pcf8523 does. */
 static bool current_epoch(uint32_t *out)
 {
-    if (clock_source != NODE_CLOCK_SOURCE_RTC) {
+    taskENTER_CRITICAL(&clock_mux);
+    const node_clock_source_t source = clock_source;
+    const uint32_t epoch_at_refresh = clock_epoch_at_refresh;
+    const int64_t refreshed_at_us = clock_refreshed_at_us;
+    taskEXIT_CRITICAL(&clock_mux);
+    if (source != NODE_CLOCK_SOURCE_RTC) {
         return false;
     }
-    int64_t elapsed_us = esp_timer_get_time() - clock_refreshed_at_us;
-    *out = clock_epoch_at_refresh + (uint32_t)(elapsed_us / 1000000);
+    int64_t elapsed_us = esp_timer_get_time() - refreshed_at_us;
+    *out = epoch_at_refresh + (uint32_t)(elapsed_us / 1000000);
     return true;
 }
 
 /* Writes epoch to the PCF8523 -- the register address followed by all seven
  * BCD bytes in one burst transaction -- and folds it straight into the
  * cache so the new time is known-good immediately, without waiting for the
- * next refresh_rtc() cycle. The only caller is an incoming TIME_SYNC
- * downlink; see service_station_link()'s STATION_MSG_TIME_SYNC case. */
+ * next refresh_rtc() cycle. storage_task only: an incoming TIME_SYNC
+ * downlink reaches it through storage_request_rtc_set(). */
 static bool set_rtc(uint32_t epoch)
 {
     if (!rtc_try_attach()) {
@@ -1304,9 +1330,7 @@ static bool set_rtc(uint32_t epoch)
         return false;
     }
 
-    clock_epoch_at_refresh = epoch;
-    clock_refreshed_at_us = esp_timer_get_time();
-    clock_source = NODE_CLOCK_SOURCE_RTC;
+    clock_publish(NODE_CLOCK_SOURCE_RTC, epoch, esp_timer_get_time());
     ESP_LOGI(TAG, "RTC: set from TIME_SYNC, epoch %" PRIu32, epoch);
     return true;
 }
@@ -1393,9 +1417,8 @@ static void maybe_send_heartbeat(void)
         return;
     }
     last_heartbeat_us = now;
-    /* Once per period, not once per loop pass: see refresh_rtc()'s own
-     * comment on keeping I2C traffic off the tag -> fire critical path. */
-    refresh_rtc();
+    /* The clock itself is refreshed by storage_task on the same period:
+     * no I2C on this task. */
     send_heartbeat();
 }
 
@@ -1664,6 +1687,12 @@ static bool sd_bus_ready = false;
 static bool sd_write_failed = false;
 static uint32_t sd_mount_attempts = 0;
 static int64_t sd_last_attempt_us = 0;
+/* When storage_task last appended a line: a mount is not retried while
+ * tags are arriving. */
+static int64_t sd_last_append_us = 0;
+/* Set by storage_task when the card fails, sent as a FAULT by the logic task:
+ * frames to the station only ever leave from that one task. */
+static volatile bool sd_fault_pending = false;
 
 /* Mounts the card and opens the record file for appending. Any failure here
  * -- the SPI bus, the mount itself, or opening the file -- leaves sd_present
@@ -1758,8 +1787,8 @@ static void sd_try_mount(void)
     }
 }
 
-/* Called every main-loop pass; does nothing unless a card is missing, the
- * retry period has passed, and no tag has been read for SD_RETRY_QUIET_US. */
+/* Called on every storage_task pass; does nothing unless a card is missing,
+ * the retry period has passed, and no line was written for SD_RETRY_QUIET_US. */
 static void maybe_retry_sd_mount(void)
 {
     if (sd_present || sd_write_failed) {
@@ -1769,7 +1798,7 @@ static void maybe_retry_sd_mount(void)
     if (now_us - sd_last_attempt_us < SD_RETRY_PERIOD_US) {
         return;
     }
-    if (tag_seen_us != 0 && now_us - tag_seen_us < SD_RETRY_QUIET_US) {
+    if (sd_last_append_us != 0 && now_us - sd_last_append_us < SD_RETRY_QUIET_US) {
         return;
     }
     sd_try_mount();
@@ -1819,7 +1848,85 @@ static void sd_record_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_u
         sd_file = NULL;
         sd_present = false;
         sd_write_failed = true;
-        send_fault(STATION_FAULT_SD_FAILURE, NULL, 0);
+        sd_fault_pending = true;
+    }
+}
+
+/* ---- storage_task: the SD card and the RTC, off the fire path ----
+ *
+ * Every write to the card (fwrite + fflush + fsync per line) and every I2C
+ * transaction with the PCF8523 used to run inside the one loop that also reads
+ * the RFID module and moves the servo. A slow card, a mount retry or a stuck
+ * bus stopped the trap from reading, firing and answering the radio for as
+ * long as it lasted. Now the logic task only queues the job and moves on;
+ * this low-priority task does the slow part. If the queue is ever full the
+ * SD line is dropped (the READS uplink still carries the read) and counted. */
+typedef enum {
+    STORAGE_SD_APPEND,
+    STORAGE_RTC_SET,
+} storage_job_kind_t;
+
+typedef struct {
+    storage_job_kind_t kind;
+    uint8_t tag[RFID_TAG_BYTES];
+    uint32_t epoch;
+    bool clock_trusted;
+    int64_t at_us;
+} storage_job_t;
+
+#define STORAGE_QUEUE_DEPTH 64
+#define STORAGE_TASK_STACK 6144
+#define STORAGE_TASK_PRIORITY 2
+static QueueHandle_t storage_queue = NULL;
+static uint32_t storage_jobs_dropped = 0;
+
+static void storage_post(const storage_job_t *job)
+{
+    if (storage_queue == NULL || xQueueSend(storage_queue, job, 0) != pdTRUE) {
+        storage_jobs_dropped++;
+        ESP_LOGW(TAG, "storage: queue full, job %d dropped (%" PRIu32 " so far)", (int)job->kind,
+                 storage_jobs_dropped);
+    }
+}
+
+static void storage_request_sd_append(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch_utc,
+                                      bool clock_trusted)
+{
+    storage_job_t job = {.kind = STORAGE_SD_APPEND, .epoch = epoch_utc, .clock_trusted = clock_trusted};
+    memcpy(job.tag, tag, RFID_TAG_BYTES);
+    storage_post(&job);
+}
+
+/* The epoch is the station's "now" when the frame arrived; storage_task adds
+ * whatever time passed in the queue before writing it. */
+static void storage_request_rtc_set(uint32_t epoch)
+{
+    const storage_job_t job = {.kind = STORAGE_RTC_SET, .epoch = epoch, .at_us = esp_timer_get_time()};
+    storage_post(&job);
+}
+
+static void storage_task(void *arg)
+{
+    (void)arg;
+    /* refresh_rtc() already ran once at boot, before this task existed. */
+    int64_t next_rtc_refresh_us = esp_timer_get_time() + (int64_t)STATION_HEARTBEAT_PERIOD_MS * 1000;
+    for (;;) {
+        storage_job_t job;
+        if (xQueueReceive(storage_queue, &job, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (job.kind == STORAGE_SD_APPEND) {
+                sd_last_append_us = esp_timer_get_time();
+                sd_record_append(job.tag, job.epoch, job.clock_trusted);
+            } else if (job.kind == STORAGE_RTC_SET) {
+                const uint32_t waited_s = (uint32_t)((esp_timer_get_time() - job.at_us) / 1000000);
+                (void)set_rtc(job.epoch + waited_s);
+            }
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us >= next_rtc_refresh_us) {
+            next_rtc_refresh_us = now_us + (int64_t)STATION_HEARTBEAT_PERIOD_MS * 1000;
+            refresh_rtc();
+        }
+        maybe_retry_sd_mount();
     }
 }
 
@@ -2383,7 +2490,7 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * set_rtc() still runs pcf8523_epoch_to_regs()'s own range
              * check, so a malformed or out-of-range epoch is refused
              * rather than partially written. */
-            (void)set_rtc(sync.epoch);
+            storage_request_rtc_set(sync.epoch);
         }
     } else if (frame->msg_type == STATION_MSG_ACK) {
         station_ack_t ack;
@@ -2957,6 +3064,247 @@ static void log_tag(const uint8_t tag[RFID_TAG_BYTES], uint32_t count, int32_t l
     }
 }
 
+/* ---- The tag path, on the logic task ----
+ *
+ * reader_task (below) only turns UART bytes into frames; everything a read
+ * means -- the fire decision, the servo, the uplink batch, the SD line -- is
+ * decided here, on the one task that also owns the trap's state and the radio,
+ * so none of that state is ever touched from two tasks. */
+typedef struct {
+    uint8_t tag[RFID_TAG_BYTES];
+    int64_t seen_us;
+    int32_t led_to_frame_ms;
+} tag_read_t;
+
+static uint32_t tags_handled = 0;
+
+static void handle_tag(const tag_read_t *read)
+{
+    const uint8_t *tag = read->tag;
+    tag_seen_us = read->seen_us;
+    /* Logged below, after the fire decision: a log line on
+     * UART0 at 115200 busy-waits ~7 ms, and two of them used to
+     * run before the servo moved. */
+    const uint32_t tag_number = ++tags_handled;
+    const int32_t led_to_frame_ms = read->led_to_frame_ms;
+    reads_today++;
+    /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
+     * own comment for why this is safe on the tag -> fire path
+     * that ask_the_release_to_fire() below is about to run.
+     * last_read_epoch itself is left untouched while the clock
+     * is unset, which is exactly the desired "still honestly 0,
+     * or still whatever the last trustworthy read was" for
+     * HEARTBEAT's own field; read_epoch/read_epoch_trustworthy
+     * below are this same call's result kept for the SD record,
+     * which -- unlike last_read_epoch -- must never carry a
+     * stale trustworthy epoch forward into an untrustworthy
+     * read: storage_request_sd_append() below always gets this read's own
+     * trust state, never a leftover one. */
+    uint32_t read_epoch = 0;
+    bool read_epoch_trustworthy = current_epoch(&read_epoch);
+    if (read_epoch_trustworthy) {
+        last_read_epoch = read_epoch;
+    }
+
+    /* The gate this whole protocol slice exists for: a disarmed
+     * trap that reads a target tag does not fire.
+     * target_list_contains() reads only the COMMITTED list --
+     * never a list still being reassembled, and never the
+     * compiled-in TARGET_TAG this used to be. Pulled into
+     * station_should_attempt_fire() (components/station_proto)
+     * so this exact decision is host-tested, including against
+     * the station link this file now also carries -- see that
+     * function's own header comment. */
+    if (station_should_attempt_fire(&node_state, target_list_contains(&targets, tag))) {
+#ifdef READER_LOCAL_SERVO
+        /* No ESP-NOW round trip: this board's own servo is
+         * GPIO26, so trap_cycle_on_fire() against the LOCAL
+         * cycle either releases the mechanism synchronously,
+         * in this same pass, or (mid-ARMING, already FIRED --
+         * see trap_cycle_on_fire()'s own guard) does nothing,
+         * both known immediately, with nothing to await and
+         * nothing that can time out. This is what makes
+         * pending_capture unnecessary here: trap_cycle's own
+         * ARMED-only gate already refuses a second fire while
+         * FIRED, which is a stronger, physically-true guard
+         * than a timer ever was. */
+        const int64_t fire_now_us = esp_timer_get_time();
+        if (local_trap_tag_held_off(have_last_fired_tag, last_fired_tag, tag,
+                                    RFID_TAG_BYTES,
+                                    (uint32_t)((fire_now_us - last_fired_us) / 1000))) {
+            /* Same bird, still at the antenna since the last release. */
+            ESP_LOGI(TAG, "not firing: same tag as the last release %" PRId64 " s ago (held until the capture is answered in the app, or %u min)",
+                     (fire_now_us - last_fired_us) / 1000000,
+                     (unsigned)(LOCAL_TRAP_SAME_TAG_HOLDOFF_MS / 60000u));
+        } else if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
+            /* ARMED -> FIRED, guaranteed by RELEASED: always a
+             * real state change, so no before/after guard is
+             * needed here, unlike the tick above. */
+            memcpy(last_fired_tag, tag, RFID_TAG_BYTES);
+            have_last_fired_tag = true;
+            last_fired_us = fire_now_us;
+            released_at_us = fire_now_us;
+            /* FIRED is made durable before the servo moves, so a
+             * brownout from the release surge reboots into
+             * re-arming instead of believing it is still armed. */
+            const int64_t nvs_start_us = esp_timer_get_time();
+            persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
+            const int64_t nvs_end_us = esp_timer_get_time();
+            servo_write(trap_cycle_angle(&local_cycle));
+            const int64_t pwm_us = esp_timer_get_time();
+            local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
+            send_captured(tag);
+            /* frame->PWM is this firmware's whole share. The
+             * servo then sees the new pulse width within one
+             * 20 ms PWM period, plus its own travel. */
+            ESP_LOGI(TAG, "FIRED locally: frame->PWM %" PRId64 " us (NVS %" PRId64 " us), LED->frame %" PRId32 " ms%s",
+                     pwm_us - tag_seen_us, nvs_end_us - nvs_start_us, led_to_frame_ms,
+                     led_to_frame_ms < 0 ? " (no LED pulse seen)" : "");
+        }
+#else
+        /* FIRE is sent here, at most -- never a CAPTURED. Whether
+         * this genuinely becomes a capture, a FAULT, or nothing
+         * (unpaired, still in cooldown, or a fire already
+         * AWAITING) is decided later, the moment -- or if -- the
+         * release actually confirms it. See
+         * ask_the_release_to_fire()'s own comment for why
+         * reporting a capture right here, on send alone, was the
+         * bug this fix closes. */
+        ask_the_release_to_fire(tag);
+#endif /* READER_LOCAL_SERVO */
+    }
+
+    /* Always last for this read, strictly after the fire
+     * decision above -- every read the module reports gets a
+     * line, target or not, armed or not, but never at the cost
+     * of delaying FIRE. See sd_record_append()'s own section
+     * header comment for the full argument. */
+    log_tag(tag, tag_number, led_to_frame_ms);
+    storage_request_sd_append(tag, read_epoch, read_epoch_trustworthy);
+
+    /* Same call site as sd_record_append() just above, and for
+     * the same reason: every read the module reports enters the
+     * batch, target or not, armed or not -- see reads_batch.h's
+     * own header comment and this file's global reads_batch
+     * declaration for why this closes the exact gap this change
+     * exists to close (the uplink used to only ever mention a
+     * tag via send_captured(), on a fire). This is otherwise a
+     * SEPARATE path from the SD write above -- no shared state,
+     * no shared buffer -- so a stalled or failed uplink batch can
+     * never cost the SD record, and a degraded card (sd_present
+     * latched false, above) never holds back the uplink either. */
+    reads_batch_add_result_t rb = reads_batch_add(
+        &reads_batch, tag, read_epoch, read_epoch_trustworthy, tag_seen_us);
+    if (rb == READS_BATCH_REJECTED_TRUST_CHANGE) {
+        /* The open batch's clock_trusted disagrees with this
+         * read's own -- flush what is already there, under its
+         * own honest flag, before this read can join anything.
+         * See reads_batch_add_result_t's own doc comment: the
+         * retry below always succeeds, since a batch this just
+         * emptied has no flag left to disagree with. */
+        send_reads("clock_trusted changed");
+        rb = reads_batch_add(&reads_batch, tag, read_epoch,
+                             read_epoch_trustworthy, tag_seen_us);
+    }
+    if (rb == READS_BATCH_FLUSH_COUNT) {
+        send_reads("17 reads");
+    }
+}
+
+/* ---- reader_task: the RFID module's UART, nothing else ----
+ *
+ * Highest of this file's tasks and alone on the second core, so a frame is
+ * timestamped the moment it completes and queued to the logic task, whatever
+ * that task or the radio are doing. It never waits on anything but the UART. */
+#define TAG_QUEUE_DEPTH 32
+#define READER_TASK_STACK 4096
+#define READER_TASK_PRIORITY 6
+#define LOGIC_TASK_PRIORITY 4
+/* How long the logic task waits for a tag before its next pass: the bound on
+ * how late a radio frame or a timer is looked at. */
+#define LOGIC_IDLE_MS 20
+static QueueHandle_t tag_queue = NULL;
+
+static void reader_task(void *arg)
+{
+    (void)arg;
+    rfid_frame_parser_t parser;
+    rfid_frame_init(&parser, RFID_DEFAULT_DEVICE_ID);
+
+    uint8_t chunk[RX_CHUNK];
+    tag_read_t read;
+    uint32_t frames = 0;
+    uint32_t dropped = 0;
+    uint32_t quiet_periods = 0;
+    uint32_t last_led_edges = 0;
+
+    for (;;) {
+        /* Block for the first byte only, then take whatever else is already
+         * buffered. Asking for sizeof(chunk) at once made uart_read_bytes()
+         * wait a further READER_IDLE_MS after every frame for bytes that
+         * never came (its timeout applies per ring-buffer receive, IDF
+         * 6.0.1), and those 50 ms sat between the frame and the servo. The
+         * line is still called quiet only after READER_IDLE_MS with nothing
+         * at all. */
+        int len = uart_read_bytes(READER_UART, chunk, 1, pdMS_TO_TICKS(READER_IDLE_MS));
+        if (len > 0) {
+            size_t buffered = 0;
+            if (uart_get_buffered_data_len(READER_UART, &buffered) == ESP_OK && buffered > 0) {
+                const size_t room = sizeof(chunk) - 1;
+                int more = uart_read_bytes(READER_UART, chunk + 1,
+                                           buffered < room ? buffered : room, 0);
+                if (more > 0) {
+                    len += more;
+                }
+            }
+        }
+        if (len <= 0) {
+            /* The line went quiet: drop anything half-assembled so a truncated
+             * frame cannot swallow the next one. */
+            rfid_frame_reset(&parser);
+
+            /* The LED is the module's own report. If it blinks while the serial
+             * line stays quiet, the reader works and the wiring does not. */
+            uint32_t edges = led_edges;
+            if (edges != last_led_edges) {
+                ESP_LOGI(TAG, "the module's LED moved: %" PRIu32 " edges", edges);
+                last_led_edges = edges;
+            }
+
+            if (++quiet_periods % 200 == 0) {
+                ESP_LOGI(TAG, "alive, tags so far: %" PRIu32 ", LED edges: %" PRIu32,
+                         frames, edges);
+            }
+            continue;
+        }
+
+        quiet_periods = 0;
+
+        for (int i = 0; i < len; i++) {
+            if (rfid_frame_feed(&parser, chunk[i], read.tag)) {
+                read.seen_us = esp_timer_get_time();
+                read.led_to_frame_ms = led_ms_before(read.seen_us);
+                frames++;
+                if (xQueueSend(tag_queue, &read, 0) != pdTRUE) {
+                    dropped++;
+                    ESP_LOGW(TAG, "reader: tag queue full, read dropped (%" PRIu32 " so far)", dropped);
+                }
+            }
+        }
+
+        /* P0 is a bring-up phase: show the raw bytes too. If they arrive but
+         * never become a tag, the problem is the baud, the parity or the
+         * device address -- and only the raw dump can tell us which. After
+         * the chunk is parsed, so it never delays a fire. */
+        char hex[RX_CHUNK * 3 + 1];
+        int n = len < RX_CHUNK ? len : RX_CHUNK;
+        for (int i = 0; i < n; i++) {
+            snprintf(&hex[i * 3], 4, "%02X ", chunk[i]);
+        }
+        ESP_LOGI(TAG, "rx %d bytes: %s", len, hex);
+    }
+}
+
 void reader_main(void)
 {
     choose_node_id();
@@ -3077,14 +3425,19 @@ void reader_main(void)
     discover_gateway();
 #endif
 
-    rfid_frame_parser_t parser;
-    rfid_frame_init(&parser, RFID_DEFAULT_DEVICE_ID);
+    refresh_rtc(); /* the first heartbeat already knows the time */
 
-    uint8_t chunk[RX_CHUNK];
-    uint8_t tag[RFID_TAG_BYTES];
-    uint32_t tags = 0;
-    uint32_t quiet_periods = 0;
-    uint32_t last_led_edges = 0;
+    /* Three tasks from here on, so nothing slow can stop a fire: reader_task
+     * reads the module, this one decides and talks to the station, and
+     * storage_task does the SD card and the RTC. See each one's comment. */
+    tag_queue = xQueueCreate(TAG_QUEUE_DEPTH, sizeof(tag_read_t));
+    storage_queue = xQueueCreate(STORAGE_QUEUE_DEPTH, sizeof(storage_job_t));
+    configASSERT(tag_queue != NULL && storage_queue != NULL);
+    vTaskPrioritySet(NULL, LOGIC_TASK_PRIORITY);
+    xTaskCreatePinnedToCore(reader_task, "reader", READER_TASK_STACK, NULL, READER_TASK_PRIORITY,
+                            NULL, portNUM_PROCESSORS > 1 ? 1 : 0);
+    xTaskCreatePinnedToCore(storage_task, "storage", STORAGE_TASK_STACK, NULL,
+                            STORAGE_TASK_PRIORITY, NULL, tskNO_AFFINITY);
 
     for (;;) {
         update_status_led();
@@ -3102,7 +3455,10 @@ void reader_main(void)
          * the station uplink's own timer, independent of the trigger link
          * both of them watch. */
         check_reads_batch_timeout();
-        maybe_retry_sd_mount();
+        if (sd_fault_pending) {
+            sd_fault_pending = false;
+            send_fault(STATION_FAULT_SD_FAILURE, NULL, 0);
+        }
 #ifndef READER_LOCAL_SERVO
         maybe_ping_for_release();
 #endif
@@ -3161,16 +3517,20 @@ void reader_main(void)
                 send_fault(STATION_FAULT_ARM_INTERRUPTED, NULL, 0);
             }
 
-            trap_cycle_state_t before_tick = trap_cycle_state(&local_cycle);
-            trap_cycle_tick(&local_cycle);
-            /* The only place this file's own ARMING -> ARMED transition
-             * happens: persist it so a reboot while ARMED restores at the
-             * wall, not at rest -- see TRAP_STATE_NVS_NAMESPACE's own
-             * comment. Gated on an actual state change, never per tick: the
-             * angle above changes every pass while ARMING, and persisting
-             * that would wear the part for a sweep NVS never needs to know
-             * about (see persist_trap_state()'s own comment). */
-            persist_trap_state_if_changed(before_tick);
+            if (cycle_now_us - last_cycle_tick_us >= (int64_t)READER_ARM_TICK_MS * 1000) {
+                last_cycle_tick_us = cycle_now_us;
+                trap_cycle_state_t before_tick = trap_cycle_state(&local_cycle);
+                trap_cycle_tick(&local_cycle);
+                /* The only place this file's own ARMING -> ARMED transition
+                 * happens: persist it so a reboot while ARMED restores at the
+                 * wall, not at rest -- see TRAP_STATE_NVS_NAMESPACE's own
+                 * comment. Gated on an actual state change, never per tick:
+                 * the angle above changes every tick while ARMING, and
+                 * persisting that would wear the part for a sweep NVS never
+                 * needs to know about (see persist_trap_state()'s own
+                 * comment). */
+                persist_trap_state_if_changed(before_tick);
+            }
         }
 
         /* Drive the servo only while it is moving, holding, or was just
@@ -3225,189 +3585,13 @@ void reader_main(void)
         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
 #endif
 
-        /* Block for the first byte only, then take whatever else is already
-         * buffered. Asking for sizeof(chunk) at once made uart_read_bytes()
-         * wait a further READER_IDLE_MS after every frame for bytes that
-         * never came (its timeout applies per ring-buffer receive, IDF
-         * 6.0.1), and those 50 ms sat between the frame and the servo. The
-         * line is still called quiet only after READER_IDLE_MS with nothing
-         * at all. */
-        int len = uart_read_bytes(READER_UART, chunk, 1, pdMS_TO_TICKS(READER_IDLE_MS));
-        if (len > 0) {
-            size_t buffered = 0;
-            if (uart_get_buffered_data_len(READER_UART, &buffered) == ESP_OK && buffered > 0) {
-                const size_t room = sizeof(chunk) - 1;
-                int more = uart_read_bytes(READER_UART, chunk + 1,
-                                           buffered < room ? buffered : room, 0);
-                if (more > 0) {
-                    len += more;
-                }
-            }
+        /* Tags come from reader_task. Waiting here, never on the UART, is what
+         * keeps a slow pass from losing a read: they queue up meanwhile. */
+        tag_read_t read;
+        if (xQueueReceive(tag_queue, &read, pdMS_TO_TICKS(LOGIC_IDLE_MS)) == pdTRUE) {
+            do {
+                handle_tag(&read);
+            } while (xQueueReceive(tag_queue, &read, 0) == pdTRUE);
         }
-        if (len <= 0) {
-            /* The line went quiet: drop anything half-assembled so a truncated
-             * frame cannot swallow the next one. */
-            rfid_frame_reset(&parser);
-
-            /* The LED is the module's own report. If it blinks while the serial
-             * line stays quiet, the reader works and the wiring does not. */
-            uint32_t edges = led_edges;
-            if (edges != last_led_edges) {
-                ESP_LOGI(TAG, "the module's LED moved: %" PRIu32 " edges", edges);
-                last_led_edges = edges;
-            }
-
-            if (++quiet_periods % 200 == 0) {
-                ESP_LOGI(TAG, "alive, tags so far: %" PRIu32 ", LED edges: %" PRIu32,
-                         tags, edges);
-            }
-            continue;
-        }
-
-        quiet_periods = 0;
-
-        for (int i = 0; i < len; i++) {
-            if (rfid_frame_feed(&parser, chunk[i], tag)) {
-                tag_seen_us = esp_timer_get_time();
-                /* Logged below, after the fire decision: a log line on
-                 * UART0 at 115200 busy-waits ~7 ms, and two of them used to
-                 * run before the servo moved. */
-                const uint32_t tag_number = ++tags;
-                const int32_t led_to_frame_ms = led_ms_before(tag_seen_us);
-                reads_today++;
-                /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
-                 * own comment for why this is safe on the tag -> fire path
-                 * that ask_the_release_to_fire() below is about to run.
-                 * last_read_epoch itself is left untouched while the clock
-                 * is unset, which is exactly the desired "still honestly 0,
-                 * or still whatever the last trustworthy read was" for
-                 * HEARTBEAT's own field; read_epoch/read_epoch_trustworthy
-                 * below are this same call's result kept for the SD record,
-                 * which -- unlike last_read_epoch -- must never carry a
-                 * stale trustworthy epoch forward into an untrustworthy
-                 * read: sd_record_append() below always gets this read's own
-                 * trust state, never a leftover one. */
-                uint32_t read_epoch = 0;
-                bool read_epoch_trustworthy = current_epoch(&read_epoch);
-                if (read_epoch_trustworthy) {
-                    last_read_epoch = read_epoch;
-                }
-
-                /* The gate this whole protocol slice exists for: a disarmed
-                 * trap that reads a target tag does not fire.
-                 * target_list_contains() reads only the COMMITTED list --
-                 * never a list still being reassembled, and never the
-                 * compiled-in TARGET_TAG this used to be. Pulled into
-                 * station_should_attempt_fire() (components/station_proto)
-                 * so this exact decision is host-tested, including against
-                 * the station link this file now also carries -- see that
-                 * function's own header comment. */
-                if (station_should_attempt_fire(&node_state, target_list_contains(&targets, tag))) {
-#ifdef READER_LOCAL_SERVO
-                    /* No ESP-NOW round trip: this board's own servo is
-                     * GPIO26, so trap_cycle_on_fire() against the LOCAL
-                     * cycle either releases the mechanism synchronously,
-                     * in this same pass, or (mid-ARMING, already FIRED --
-                     * see trap_cycle_on_fire()'s own guard) does nothing,
-                     * both known immediately, with nothing to await and
-                     * nothing that can time out. This is what makes
-                     * pending_capture unnecessary here: trap_cycle's own
-                     * ARMED-only gate already refuses a second fire while
-                     * FIRED, which is a stronger, physically-true guard
-                     * than a timer ever was. */
-                    const int64_t fire_now_us = esp_timer_get_time();
-                    if (local_trap_tag_held_off(have_last_fired_tag, last_fired_tag, tag,
-                                                RFID_TAG_BYTES,
-                                                (uint32_t)((fire_now_us - last_fired_us) / 1000))) {
-                        /* Same bird, still at the antenna since the last release. */
-                        ESP_LOGI(TAG, "not firing: same tag as the last release %" PRId64 " s ago (held until the capture is answered in the app, or %u min)",
-                                 (fire_now_us - last_fired_us) / 1000000,
-                                 (unsigned)(LOCAL_TRAP_SAME_TAG_HOLDOFF_MS / 60000u));
-                    } else if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
-                        /* ARMED -> FIRED, guaranteed by RELEASED: always a
-                         * real state change, so no before/after guard is
-                         * needed here, unlike the tick above. */
-                        memcpy(last_fired_tag, tag, RFID_TAG_BYTES);
-                        have_last_fired_tag = true;
-                        last_fired_us = fire_now_us;
-                        released_at_us = fire_now_us;
-                        /* FIRED is made durable before the servo moves, so a
-                         * brownout from the release surge reboots into
-                         * re-arming instead of believing it is still armed. */
-                        const int64_t nvs_start_us = esp_timer_get_time();
-                        persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
-                        const int64_t nvs_end_us = esp_timer_get_time();
-                        servo_write(trap_cycle_angle(&local_cycle));
-                        const int64_t pwm_us = esp_timer_get_time();
-                        local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
-                        send_captured(tag);
-                        /* frame->PWM is this firmware's whole share. The
-                         * servo then sees the new pulse width within one
-                         * 20 ms PWM period, plus its own travel. */
-                        ESP_LOGI(TAG, "FIRED locally: frame->PWM %" PRId64 " us (NVS %" PRId64 " us), LED->frame %" PRId32 " ms%s",
-                                 pwm_us - tag_seen_us, nvs_end_us - nvs_start_us, led_to_frame_ms,
-                                 led_to_frame_ms < 0 ? " (no LED pulse seen)" : "");
-                    }
-#else
-                    /* FIRE is sent here, at most -- never a CAPTURED. Whether
-                     * this genuinely becomes a capture, a FAULT, or nothing
-                     * (unpaired, still in cooldown, or a fire already
-                     * AWAITING) is decided later, the moment -- or if -- the
-                     * release actually confirms it. See
-                     * ask_the_release_to_fire()'s own comment for why
-                     * reporting a capture right here, on send alone, was the
-                     * bug this fix closes. */
-                    ask_the_release_to_fire(tag);
-#endif /* READER_LOCAL_SERVO */
-                }
-
-                /* Always last for this read, strictly after the fire
-                 * decision above -- every read the module reports gets a
-                 * line, target or not, armed or not, but never at the cost
-                 * of delaying FIRE. See sd_record_append()'s own section
-                 * header comment for the full argument. */
-                log_tag(tag, tag_number, led_to_frame_ms);
-                sd_record_append(tag, read_epoch, read_epoch_trustworthy);
-
-                /* Same call site as sd_record_append() just above, and for
-                 * the same reason: every read the module reports enters the
-                 * batch, target or not, armed or not -- see reads_batch.h's
-                 * own header comment and this file's global reads_batch
-                 * declaration for why this closes the exact gap this change
-                 * exists to close (the uplink used to only ever mention a
-                 * tag via send_captured(), on a fire). This is otherwise a
-                 * SEPARATE path from the SD write above -- no shared state,
-                 * no shared buffer -- so a stalled or failed uplink batch can
-                 * never cost the SD record, and a degraded card (sd_present
-                 * latched false, above) never holds back the uplink either. */
-                reads_batch_add_result_t rb = reads_batch_add(
-                    &reads_batch, tag, read_epoch, read_epoch_trustworthy, tag_seen_us);
-                if (rb == READS_BATCH_REJECTED_TRUST_CHANGE) {
-                    /* The open batch's clock_trusted disagrees with this
-                     * read's own -- flush what is already there, under its
-                     * own honest flag, before this read can join anything.
-                     * See reads_batch_add_result_t's own doc comment: the
-                     * retry below always succeeds, since a batch this just
-                     * emptied has no flag left to disagree with. */
-                    send_reads("clock_trusted changed");
-                    rb = reads_batch_add(&reads_batch, tag, read_epoch,
-                                         read_epoch_trustworthy, tag_seen_us);
-                }
-                if (rb == READS_BATCH_FLUSH_COUNT) {
-                    send_reads("17 reads");
-                }
-            }
-        }
-
-        /* P0 is a bring-up phase: show the raw bytes too. If they arrive but
-         * never become a tag, the problem is the baud, the parity or the
-         * device address -- and only the raw dump can tell us which. After
-         * the chunk is parsed, so it never delays a fire. */
-        char hex[RX_CHUNK * 3 + 1];
-        int n = len < RX_CHUNK ? len : RX_CHUNK;
-        for (int i = 0; i < n; i++) {
-            snprintf(&hex[i * 3], 4, "%02X ", chunk[i]);
-        }
-        ESP_LOGI(TAG, "rx %d bytes: %s", len, hex);
     }
 }

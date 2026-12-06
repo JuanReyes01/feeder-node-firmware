@@ -10,6 +10,8 @@
  *   pio run -e gateway         -> device 3, the ESP-NOW/USB-serial bridge
  *   pio run -e calibrate       -> latch calibration over the USB console
  *   pio run -e featherwing_check -> Adalogger FeatherWing (RTC + SD) check
+ *   pio run -e bench_check     -> bench check of a trap PCB: reader, servo,
+ *                                  RTC and SD in one flash
  *   pio run -e reader_gateway  -> device 1, station link over the gateway
  *                                  above instead of Wi-Fi or USB-serial
  */
@@ -18,6 +20,7 @@ void release_main(void);
 void gateway_main(void);
 void calibrate_main(void);
 void featherwing_check_main(void);
+void bench_check_main(void);
 
 void app_main(void)
 {
@@ -29,6 +32,8 @@ void app_main(void)
     calibrate_main();
 #elif defined(APP_FEATHERWING_CHECK)
     featherwing_check_main();
+#elif defined(APP_BENCH_CHECK)
+    bench_check_main();
 #else
     reader_main();
 #endif

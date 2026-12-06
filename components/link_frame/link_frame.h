@@ -97,6 +97,17 @@
 #define LINK_MSG_GATEWAY_PRESENT    0xA7
 #define LINK_MSG_STATION_UPLINK     0xA8
 #define LINK_MSG_STATION_DOWNLINK   0xA9
+/* Added 2026-12-05, one-hop relaying (messages.md, LINK_REPORT): a trap that
+ * reaches the gateway directly answers another trap's GATEWAY_HELLO with
+ * this, empty payload, offering to carry its station traffic. The asker
+ * takes a gateway's GATEWAY_PRESENT over any offer, and an offer only when no
+ * gateway answered. STATION_UPLINK/_DOWNLINK then ride through the relay
+ * unchanged except for `hops` (low nibble +1, in the link header and in the
+ * inner station frame), and the relay sends them on with the ORIGINATING
+ * trap's node_id in the link header, so the gateway learns that node_id ->
+ * the relay's MAC and sends its downlinks there. A trap relays only while it
+ * reaches the gateway itself: never more than one hop. */
+#define LINK_MSG_RELAY_PRESENT      0xAA
 
 #define LINK_FLAG_ACK_REQUIRED  0x01
 #define LINK_FLAG_RETRANSMIT    0x02

@@ -116,6 +116,11 @@ void hello_announce_note_sent(hello_announce_t *st, uint16_t msg_id, int64_t now
  * reconnect does not resend a HELLO the station already has: see this
  * file's own header comment on why CAPTURED's model ("retried until
  * acknowledged") never re-opens something already closed either. */
+/* The way to the station just opened (a gateway or a relay was found): an
+ * unacknowledged HELLO goes out on the next poll and the backoff starts over,
+ * since every earlier attempt went nowhere. No-op once acknowledged. */
+void hello_announce_send_now(hello_announce_t *st);
+
 bool hello_announce_on_ack(hello_announce_t *st, uint16_t acked_msg_id);
 
 bool hello_announce_is_acknowledged(const hello_announce_t *st);

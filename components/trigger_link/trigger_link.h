@@ -74,6 +74,7 @@ typedef struct {
     uint8_t  raw[LINK_FRAME_MAX];
     uint8_t  len;
     int64_t  received_us;
+    int8_t   rssi; /* dBm of this frame, 0 when the driver did not say */
 } trigger_link_rx_t;
 
 /* before_wifi_init, if not NULL, runs after esp_netif_init()/
@@ -108,6 +109,20 @@ esp_err_t trigger_link_send(const uint8_t peer[TRIGGER_LINK_MAC_BYTES],
 
 /* Waits up to timeout_ms for a frame. Returns false on timeout. */
 bool trigger_link_receive(trigger_link_rx_t *out, uint32_t timeout_ms);
+
+/* Same as trigger_link_send(), with the link header's node_id and hops given
+ * by the caller instead of this board's own: what a relay uses to pass on
+ * another trap's frame as that trap's (link_frame.h, LINK_MSG_RELAY_PRESENT). */
+esp_err_t trigger_link_forward(const uint8_t peer[TRIGGER_LINK_MAC_BYTES], uint8_t msg_type,
+                               uint16_t node_id, uint8_t hops, const uint8_t *payload,
+                               uint8_t len);
+
+/* Delivery to one peer, from ESP-NOW's own MAC-layer acknowledgement: every
+ * unicast to the watched peer that is not acknowledged adds one, every one
+ * that is resets to 0. A run of failures is a lost link long before any
+ * keepalive timeout says so. NULL stops watching. */
+void trigger_link_watch(const uint8_t peer[TRIGGER_LINK_MAC_BYTES]);
+uint8_t trigger_link_watch_failures(void);
 
 extern const uint8_t TRIGGER_LINK_BROADCAST[TRIGGER_LINK_MAC_BYTES];
 

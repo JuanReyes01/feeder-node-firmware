@@ -33,10 +33,45 @@ static void on_receive(const esp_now_recv_info_t *info, const uint8_t *data, int
     memcpy(rx.raw, data, (size_t)len);
     rx.len = (uint8_t)len;
     rx.received_us = esp_timer_get_time();
+    rx.rssi = (info->rx_ctrl != NULL) ? (int8_t)info->rx_ctrl->rssi : 0;
 
     /* Never block inside the radio callback: a full queue drops the frame and
      * the sender's retry covers it. */
     xQueueSend(rx_queue, &rx, 0);
+}
+
+/* The watched peer (trigger_link_watch()). Written by the caller's task,
+ * read in the Wi-Fi task's send callback; a stale read costs one count. */
+static uint8_t watched_peer[TRIGGER_LINK_MAC_BYTES];
+static volatile bool watching;
+static volatile uint8_t watched_failures;
+
+static void on_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
+{
+    if (!watching || tx_info == NULL || tx_info->des_addr == NULL ||
+        memcmp(tx_info->des_addr, watched_peer, TRIGGER_LINK_MAC_BYTES) != 0) {
+        return;
+    }
+    if (status == ESP_NOW_SEND_SUCCESS) {
+        watched_failures = 0;
+    } else if (watched_failures < UINT8_MAX) {
+        watched_failures++;
+    }
+}
+
+void trigger_link_watch(const uint8_t peer[TRIGGER_LINK_MAC_BYTES])
+{
+    watching = false;
+    watched_failures = 0;
+    if (peer != NULL) {
+        memcpy(watched_peer, peer, TRIGGER_LINK_MAC_BYTES);
+        watching = true;
+    }
+}
+
+uint8_t trigger_link_watch_failures(void)
+{
+    return watched_failures;
 }
 
 esp_err_t trigger_link_init(uint16_t node_id, void (*before_wifi_init)(void))
@@ -86,6 +121,7 @@ esp_err_t trigger_link_init(uint16_t node_id, void (*before_wifi_init)(void))
 
     ESP_ERROR_CHECK(esp_now_init());
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_receive));
+    ESP_ERROR_CHECK(esp_now_register_send_cb(on_sent));
 
     uint8_t mac[TRIGGER_LINK_MAC_BYTES];
     trigger_link_own_mac(mac);
@@ -136,6 +172,13 @@ static esp_err_t ensure_peer(const uint8_t peer[TRIGGER_LINK_MAC_BYTES])
 esp_err_t trigger_link_send(const uint8_t peer[TRIGGER_LINK_MAC_BYTES],
                             uint8_t msg_type, const uint8_t *payload, uint8_t len)
 {
+    return trigger_link_forward(peer, msg_type, own_node_id, 0, payload, len);
+}
+
+esp_err_t trigger_link_forward(const uint8_t peer[TRIGGER_LINK_MAC_BYTES], uint8_t msg_type,
+                               uint16_t node_id, uint8_t hops, const uint8_t *payload,
+                               uint8_t len)
+{
     esp_err_t err = ensure_peer(peer);
     if (err != ESP_OK) {
         return err;
@@ -143,10 +186,10 @@ esp_err_t trigger_link_send(const uint8_t peer[TRIGGER_LINK_MAC_BYTES],
 
     const link_frame_t frame = {
         .msg_type = msg_type,
-        .node_id = own_node_id,
+        .node_id = node_id,
         .msg_id = next_msg_id++,
         .flags = LINK_FLAG_ACK_REQUIRED,
-        .hops = 0,
+        .hops = hops,
         .payload_len = len,
         .payload = payload,
     };

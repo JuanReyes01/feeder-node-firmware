@@ -214,6 +214,60 @@ bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_s
     return true;
 }
 
+bool station_decode_calibrate(const uint8_t *payload, size_t len, station_calibrate_t *out)
+{
+    if (len != STATION_CALIBRATE_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    out->action = payload[0];
+    out->angle = payload[1];
+    out->released = payload[2];
+    out->armed = payload[3];
+    return true;
+}
+
+size_t station_encode_calibration(const station_calibration_t *report, uint8_t *out,
+                                  size_t out_cap)
+{
+    if (out_cap < STATION_CALIBRATION_PAYLOAD_BYTES) {
+        return 0;
+    }
+    uint8_t *p = out;
+    p = put_u16le(p, report->answers_msg_id);
+    *p++ = report->action;
+    *p++ = report->result;
+    *p++ = report->calibrating;
+    *p++ = report->angle;
+    *p++ = report->released;
+    *p++ = report->armed;
+    return (size_t)(p - out);
+}
+
+size_t station_encode_link_report(const station_link_report_t *report, uint8_t *out,
+                                  size_t out_cap)
+{
+    if (report->child_count > STATION_LINK_REPORT_MAX_CHILDREN) {
+        return 0;
+    }
+    const size_t len = STATION_LINK_REPORT_HEADER_BYTES +
+                       (size_t)report->child_count * STATION_LINK_REPORT_CHILD_BYTES;
+    if (out_cap < len) {
+        return 0;
+    }
+    uint8_t *p = out;
+    *p++ = report->reason;
+    *p++ = report->via_relay;
+    p = put_u16le(p, report->parent);
+    *p++ = (uint8_t)report->parent_rssi;
+    *p++ = report->child_count;
+    for (uint8_t i = 0; i < report->child_count; i++) {
+        p = put_u16le(p, report->children[i].node_id);
+        *p++ = (uint8_t)report->children[i].rssi;
+        p = put_u16le(p, report->children[i].frames);
+    }
+    return (size_t)(p - out);
+}
+
 bool station_decode_ack(const uint8_t *payload, size_t len, station_ack_t *out)
 {
     if (len != STATION_ACK_PAYLOAD_BYTES || payload == NULL || out == NULL) {

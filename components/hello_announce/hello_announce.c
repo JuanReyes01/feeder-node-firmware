@@ -13,7 +13,12 @@ static const int64_t BACKOFF_SCHEDULE_US[] = {
     2000000,  /* 2 s */
     4000000,  /* 4 s */
     8000000,  /* 8 s */
-    30000000, /* 30 s, repeats from here on -- there is no give-up */
+    /* 5 s, repeats from here on -- there is no give-up. Was 30 s until
+     * 2026-12-05: until its HELLO lands the station takes a restarted trap's
+     * frames for replays of its last boot and drops them, so every extra
+     * second here is a second the trap is invisible. 5 s is the heartbeat's
+     * own period; a HELLO is 17 bytes. */
+    5000000,
 };
 #define BACKOFF_STEP_COUNT (sizeof(BACKOFF_SCHEDULE_US) / sizeof(BACKOFF_SCHEDULE_US[0]))
 #define BACKOFF_LAST_STEP  (BACKOFF_STEP_COUNT - 1)
@@ -43,6 +48,15 @@ void hello_announce_note_sent(hello_announce_t *st, uint16_t msg_id, int64_t now
     if (st->backoff_step < BACKOFF_LAST_STEP) {
         st->backoff_step++;
     }
+}
+
+void hello_announce_send_now(hello_announce_t *st)
+{
+    if (st->acknowledged) {
+        return;
+    }
+    st->next_send_us = 0;
+    st->backoff_step = 0;
 }
 
 bool hello_announce_on_ack(hello_announce_t *st, uint16_t acked_msg_id)

@@ -217,6 +217,46 @@ static peer_liveness_t release_liveness;
 static uint8_t gateway_mac[TRIGGER_LINK_MAC_BYTES];
 static bool gateway_paired = false;
 static peer_liveness_t gateway_liveness;
+
+/* One-hop relaying (link_frame.h's LINK_MSG_RELAY_PRESENT, messages.md's
+ * LINK_REPORT), added 2026-12-05. gateway_mac above is this trap's PARENT:
+ * the gateway itself, or, while via_relay, another trap that reaches it. A
+ * trap that reaches the gateway itself carries up to
+ * STATION_LINK_REPORT_MAX_CHILDREN others (relay_children); one that goes
+ * through a relay carries nobody, so there is never a second hop. Build with
+ * -DTRAP_NO_RELAY for a trap that must never carry anyone. */
+static bool via_relay = false;
+static uint16_t parent_node_id = 0;   /* the relay's node_id; 0 for the gateway */
+static int8_t parent_rssi = 0;        /* dBm of the last frame from the parent */
+static int64_t parent_contact_us = 0; /* when the parent was last heard */
+/* An offer heard while looking for a way to the station. Taken only when no
+ * gateway answered within RELAY_OFFER_WAIT_MS: direct always wins. */
+static int64_t relay_offer_us = 0;
+static uint8_t relay_offer_mac[TRIGGER_LINK_MAC_BYTES];
+static uint16_t relay_offer_node_id;
+static int8_t relay_offer_rssi;
+typedef struct {
+    bool used;
+    uint16_t node_id;
+    uint8_t mac[TRIGGER_LINK_MAC_BYTES];
+    int8_t rssi;     /* dBm of its last frame */
+    uint16_t frames; /* relayed for it since the last LINK_REPORT */
+    int64_t last_us;
+} relay_child_t;
+static relay_child_t relay_children[STATION_LINK_REPORT_MAX_CHILDREN];
+static bool link_report_due = false; /* the link changed: report at once */
+static int64_t last_link_report_us = 0;
+
+#define GATEWAY_KEEPALIVE_MS  10000 /* ping the parent; it answers */
+#define PARENT_SILENCE_MS     35000 /* three pings unanswered: the parent is gone */
+#define PARENT_SEND_FAILURES  3     /* unicasts in a row not acknowledged: gone */
+#define RELAY_OFFER_WAIT_MS   1500
+#define DIRECT_PROBE_MS       20000 /* through a relay, look for the gateway itself */
+#define LINK_REPORT_PERIOD_MS 30000
+#define RELAY_CHILD_EXPIRY_MS 60000
+
+static void pair_with(const uint8_t mac[TRIGGER_LINK_MAC_BYTES], bool relay, uint16_t relay_node_id,
+                      int8_t rssi, int64_t at_us);
 #endif /* STATION_LINK_GATEWAY */
 
 /* When the tag was parsed. The number that matters is from here to the
@@ -458,6 +498,22 @@ static trap_cycle_t local_cycle;
  * them (docs/pending.md). The feeder keeps reading tags; the servo is never
  * driven and ARM is refused. */
 static bool trap_calibrated = true;
+/* The angles NVS holds (trap_calibration_load/save), -1 while it has none:
+ * what CALIBRATION reports to the station. */
+static int saved_released = -1;
+static int saved_armed = -1;
+/* Calibration from the station (CALIBRATE 0x89, messages.md). While true the
+ * trap is released and neither arms nor fires; the servo goes only where the
+ * station sends it and is left unpowered LOCAL_TRAP_SETTLE_MS later, as in
+ * the trap. calibration_angle is -1 until the first MOVE: like
+ * apps/calibrate, nothing moves until somebody asks for an angle. */
+static bool calibrating;
+static int calibration_angle = -1;
+static int64_t calibration_moved_us;
+static int64_t calibration_last_command_us;
+/* A station that dies mid-calibration must not leave the trap out of service
+ * for good: with no CALIBRATE for this long, the trap leaves on its own. */
+#define CALIBRATION_IDLE_EXIT_US (10LL * 60LL * 1000000LL)
 /* Kept here rather than inside the loop so the servo's drive survives a pass:
  * see the tick block for why it is not written unconditionally. */
 static int last_servo_angle = -1;
@@ -627,6 +683,8 @@ static void load_trap_calibration(void)
     int armed;
     if (trap_calibration_load(&released, &armed)) {
         trap_cycle_set_geometry(released, armed);
+        saved_released = released;
+        saved_armed = armed;
         ESP_LOGI(TAG, "trap: calibrated, released %d, armed %d", released, armed);
         return;
     }
@@ -830,15 +888,25 @@ static void discover_gateway(void)
         }
 
         link_frame_t frame;
-        if (link_frame_decode(rx.raw, rx.len, &frame) &&
-            frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
-            memcpy(gateway_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-            gateway_paired = true;
-            peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
-            ESP_LOGI(TAG, "found gateway %02X:%02X:%02X:%02X:%02X:%02X",
-                     gateway_mac[0], gateway_mac[1], gateway_mac[2],
-                     gateway_mac[3], gateway_mac[4], gateway_mac[5]);
+        if (!link_frame_decode(rx.raw, rx.len, &frame)) {
+            continue;
         }
+        if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
+            pair_with(rx.peer, false, 0, rx.rssi, rx.received_us);
+        } else if (frame.msg_type == LINK_MSG_RELAY_PRESENT &&
+                   (relay_offer_us == 0 || rx.rssi > relay_offer_rssi)) {
+            relay_offer_us = rx.received_us;
+            memcpy(relay_offer_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+            relay_offer_node_id = frame.node_id;
+            relay_offer_rssi = rx.rssi;
+        }
+    }
+
+    if (!gateway_paired && relay_offer_us != 0) {
+        /* No gateway in reach, but a trap that reaches it offered to carry
+         * this one's station traffic (the strongest offer heard). */
+        pair_with(relay_offer_mac, true, relay_offer_node_id, relay_offer_rssi,
+                  esp_timer_get_time());
     }
 
     if (!gateway_paired) {
@@ -1335,6 +1403,28 @@ static bool set_rtc(uint32_t epoch)
     return true;
 }
 
+#ifdef READER_LOCAL_SERVO
+/* CALIBRATION (0x08): answers a CALIBRATE (answers_msg_id = its msg_id), or
+ * says unsolicited (0, STATION_CALIBRATION_UNSOLICITED) whether this trap is
+ * calibrated and with which angles -- after every HELLO, so a station learns
+ * it without asking, and when calibration ends on its own. */
+static void send_calibration_report(uint16_t answers_msg_id, uint8_t action, uint8_t result)
+{
+    const station_calibration_t report = {
+        .answers_msg_id = answers_msg_id,
+        .action = action,
+        .result = result,
+        .calibrating = calibrating ? 1 : 0,
+        .angle = calibration_angle >= 0 ? (uint8_t)calibration_angle : STATION_CALIBRATION_NONE,
+        .released = saved_released >= 0 ? (uint8_t)saved_released : STATION_CALIBRATION_NONE,
+        .armed = saved_armed >= 0 ? (uint8_t)saved_armed : STATION_CALIBRATION_NONE,
+    };
+    uint8_t payload[STATION_CALIBRATION_PAYLOAD_BYTES];
+    size_t len = station_encode_calibration(&report, payload, sizeof(payload));
+    (void)send_station_frame(STATION_MSG_CALIBRATION, 0, payload, (uint8_t)len);
+}
+#endif /* READER_LOCAL_SERVO */
+
 /* Builds and sends this boot's HELLO, ack_required set -- the one uplink in
  * this file that claims that flag, because it is the one uplink whose loss
  * actually matters: see components/hello_announce's own header comment and
@@ -1366,6 +1456,10 @@ static void send_hello(void)
     uint16_t msg_id = send_station_frame(STATION_MSG_HELLO, LINK_FLAG_ACK_REQUIRED, payload,
                                           (uint8_t)len);
     hello_announce_note_sent(&hello, msg_id, esp_timer_get_time());
+#ifdef READER_LOCAL_SERVO
+    /* Right behind HELLO, never before it: the station takes HELLO first. */
+    send_calibration_report(0, STATION_CALIBRATION_UNSOLICITED, STATION_CALIBRATION_OK);
+#endif
 }
 
 /* Polled every loop pass, same shape as maybe_send_heartbeat() below, but
@@ -1373,6 +1467,13 @@ static void send_hello(void)
  * instead of a fixed period -- see that function's own header comment. */
 static void maybe_send_hello(void)
 {
+#ifdef STATION_LINK_GATEWAY
+    /* An attempt with no way to the station goes nowhere and only stretches
+     * the backoff; pair_with() makes it due again the moment one opens. */
+    if (!gateway_paired) {
+        return;
+    }
+#endif
     if (hello_announce_should_send(&hello, esp_timer_get_time())) {
         send_hello();
     }
@@ -2001,6 +2102,179 @@ static void apply_release_state(uint8_t release_state)
 #endif /* READER_LOCAL_SERVO */
 
 /* Drains whatever the release has said. Called with no wait, from the loop. */
+#ifdef STATION_LINK_GATEWAY
+/* The way to the station opened: the gateway itself, or a relay trap. */
+static void pair_with(const uint8_t mac[TRIGGER_LINK_MAC_BYTES], bool relay, uint16_t relay_node_id,
+                      int8_t rssi, int64_t at_us)
+{
+    memcpy(gateway_mac, mac, TRIGGER_LINK_MAC_BYTES);
+    gateway_paired = true;
+    via_relay = relay;
+    parent_node_id = relay ? relay_node_id : 0;
+    parent_rssi = rssi;
+    parent_contact_us = at_us;
+    relay_offer_us = 0;
+    peer_liveness_mark_contact(&gateway_liveness, at_us);
+    trigger_link_watch(gateway_mac);
+    /* A HELLO still waiting goes out now, on this path: until it lands the
+     * station drops a restarted trap's frames as replays. */
+    hello_announce_send_now(&hello);
+    link_report_due = true;
+    if (relay) {
+        ESP_LOGW(TAG, "station link: through relay trap %04X (%02X:%02X:%02X:%02X:%02X:%02X), %d dBm",
+                 (unsigned)relay_node_id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (int)rssi);
+    } else {
+        ESP_LOGI(TAG, "found gateway %02X:%02X:%02X:%02X:%02X:%02X, %d dBm", mac[0], mac[1],
+                 mac[2], mac[3], mac[4], mac[5], (int)rssi);
+    }
+}
+
+/* The parent stopped answering. Whoever this trap carried cannot be carried
+ * any more: their own pings go unanswered and they look for another way. */
+static void unpair(const char *why)
+{
+    if (!gateway_paired) {
+        return;
+    }
+    gateway_paired = false;
+    via_relay = false;
+    trigger_link_watch(NULL);
+    memset(relay_children, 0, sizeof(relay_children));
+    link_report_due = true;
+    ESP_LOGW(TAG, "station link lost (%s): looking for the gateway or a relay", why);
+}
+
+#ifndef TRAP_NO_RELAY
+static relay_child_t *relay_child(uint16_t node_id, const uint8_t mac[TRIGGER_LINK_MAC_BYTES],
+                                  bool create)
+{
+    relay_child_t *free_slot = NULL;
+    for (size_t i = 0; i < STATION_LINK_REPORT_MAX_CHILDREN; i++) {
+        relay_child_t *child = &relay_children[i];
+        if (child->used && child->node_id == node_id) {
+            memcpy(child->mac, mac, TRIGGER_LINK_MAC_BYTES);
+            return child;
+        }
+        if (!child->used && free_slot == NULL) {
+            free_slot = child;
+        }
+    }
+    if (!create || free_slot == NULL) {
+        return NULL;
+    }
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->used = true;
+    free_slot->node_id = node_id;
+    memcpy(free_slot->mac, mac, TRIGGER_LINK_MAC_BYTES);
+    link_report_due = true;
+    ESP_LOGI(TAG, "relay: now carrying trap %04X", (unsigned)node_id);
+    return free_slot;
+}
+#endif /* TRAP_NO_RELAY */
+
+/* Another trap's station frame, to pass on to the gateway as that trap's:
+ * its node_id stays in the link header, so the gateway learns it is reached
+ * through this board, and hops goes up by one in both headers. */
+static void relay_uplink(const link_frame_t *frame, const trigger_link_rx_t *rx)
+{
+#ifdef TRAP_NO_RELAY
+    (void)frame;
+    (void)rx;
+#else
+    if (!gateway_paired || via_relay || frame->node_id == self_node_id ||
+        frame->payload_len < LINK_HEADER_BYTES) {
+        return; /* only a trap that reaches the gateway itself carries anyone */
+    }
+    relay_child_t *child = relay_child(frame->node_id, rx->peer, true);
+    if (child != NULL) {
+        child->rssi = rx->rssi;
+        child->last_us = rx->received_us;
+        if (child->frames < UINT16_MAX) {
+            child->frames++;
+        }
+    }
+    uint8_t inner[LINK_PAYLOAD_MAX];
+    memcpy(inner, frame->payload, frame->payload_len);
+    inner[7] = (uint8_t)((inner[7] & 0xF0) | ((inner[7] + 1) & 0x0F)); /* hops taken */
+    (void)trigger_link_forward(gateway_mac, LINK_MSG_STATION_UPLINK, frame->node_id,
+                               (uint8_t)(frame->hops + 1), inner, frame->payload_len);
+#endif
+}
+
+/* A downlink the gateway sent here for a trap this board carries (or for
+ * every trap): passed on unchanged. */
+static void relay_downlink(uint16_t node_id, const uint8_t *raw, uint8_t len, uint8_t hops)
+{
+#ifdef TRAP_NO_RELAY
+    (void)node_id;
+    (void)raw;
+    (void)len;
+    (void)hops;
+#else
+    for (size_t i = 0; i < STATION_LINK_REPORT_MAX_CHILDREN; i++) {
+        const relay_child_t *child = &relay_children[i];
+        if (child->used && (node_id == LINK_BROADCAST_NODE_ID || child->node_id == node_id)) {
+            (void)trigger_link_forward(child->mac, LINK_MSG_STATION_DOWNLINK, node_id,
+                                       (uint8_t)(hops + 1), raw, len);
+        }
+    }
+#endif
+}
+
+/* LINK_REPORT (messages.md): which way this trap goes and whom it carries. */
+static void send_link_report(uint8_t reason)
+{
+    station_link_report_t report = {
+        .reason = reason,
+        .via_relay = via_relay ? 1 : 0,
+        .parent = via_relay ? parent_node_id : 0,
+        .parent_rssi = parent_rssi,
+        .child_count = 0,
+    };
+    for (size_t i = 0; i < STATION_LINK_REPORT_MAX_CHILDREN; i++) {
+        relay_child_t *child = &relay_children[i];
+        if (!child->used) {
+            continue;
+        }
+        station_link_child_t *out = &report.children[report.child_count++];
+        out->node_id = child->node_id;
+        out->rssi = child->rssi;
+        out->frames = child->frames;
+        child->frames = 0;
+    }
+    uint8_t payload[STATION_LINK_REPORT_HEADER_BYTES +
+                    STATION_LINK_REPORT_MAX_CHILDREN * STATION_LINK_REPORT_CHILD_BYTES];
+    size_t len = station_encode_link_report(&report, payload, sizeof(payload));
+    if (len > 0) {
+        (void)send_station_frame(STATION_MSG_LINK_REPORT, 0, payload, (uint8_t)len);
+    }
+}
+
+static void maybe_send_link_report(void)
+{
+    const int64_t now = esp_timer_get_time();
+    for (size_t i = 0; i < STATION_LINK_REPORT_MAX_CHILDREN; i++) {
+        relay_child_t *child = &relay_children[i];
+        if (child->used && now - child->last_us > (int64_t)RELAY_CHILD_EXPIRY_MS * 1000) {
+            child->used = false;
+            link_report_due = true;
+            ESP_LOGI(TAG, "relay: trap %04X stopped coming through here", (unsigned)child->node_id);
+        }
+    }
+    if (!gateway_paired) {
+        return;
+    }
+    if (link_report_due) {
+        link_report_due = false;
+        last_link_report_us = now;
+        send_link_report(STATION_LINK_CHANGED);
+    } else if (now - last_link_report_us >= (int64_t)LINK_REPORT_PERIOD_MS * 1000) {
+        last_link_report_us = now;
+        send_link_report(STATION_LINK_PERIODIC);
+    }
+}
+#endif /* STATION_LINK_GATEWAY */
+
 static void service_the_link(void)
 {
     trigger_link_rx_t rx;
@@ -2023,6 +2297,8 @@ static void service_the_link(void)
              * direction: any frame from it is proof of contact, not only a
              * reply to a keepalive HELLO. */
             peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
+            parent_contact_us = rx.received_us;
+            parent_rssi = rx.rssi;
         }
 #endif /* STATION_LINK_GATEWAY */
 
@@ -2101,20 +2377,38 @@ static void service_the_link(void)
 #endif /* READER_LOCAL_SERVO */
 #ifdef STATION_LINK_GATEWAY
         else if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
-            if (!gateway_paired) {
-                /* Same "pairing is not a boot-time event" reasoning as
-                 * LINK_MSG_RELEASE_STATE above: discover_gateway() only
-                 * listens for five seconds at boot. */
-                memcpy(gateway_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-                gateway_paired = true;
-                peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
-                ESP_LOGI(TAG, "found gateway %02X:%02X:%02X:%02X:%02X:%02X",
-                         gateway_mac[0], gateway_mac[1], gateway_mac[2],
-                         gateway_mac[3], gateway_mac[4], gateway_mac[5]);
+            /* The gateway itself: taken when looking, and over a relay. Not a
+             * boot-time-only event: discover_gateway() listens for five
+             * seconds at boot. */
+            if (!gateway_paired || via_relay) {
+                pair_with(rx.peer, false, 0, rx.rssi, rx.received_us);
             }
-            /* else: already paired -- this function's own top already
-             * covered liveness, and GATEWAY_PRESENT carries no state to
-             * mirror (empty payload, existence is the whole message). */
+        } else if (frame.msg_type == LINK_MSG_RELAY_PRESENT) {
+            /* An offer to carry this trap; check_gateway_liveness() takes the
+             * strongest one if no gateway answers first. */
+            if (!gateway_paired && (relay_offer_us == 0 || rx.rssi > relay_offer_rssi)) {
+                if (relay_offer_us == 0) {
+                    relay_offer_us = rx.received_us;
+                }
+                memcpy(relay_offer_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
+                relay_offer_node_id = frame.node_id;
+                relay_offer_rssi = rx.rssi;
+            }
+        } else if (frame.msg_type == LINK_MSG_GATEWAY_HELLO) {
+            /* Another trap looking for the station, or one this board carries
+             * pinging it: offered only while this board reaches the gateway. */
+#ifndef TRAP_NO_RELAY
+            if (gateway_paired && !via_relay) {
+                trigger_link_send(rx.peer, LINK_MSG_RELAY_PRESENT, NULL, 0);
+                relay_child_t *child = relay_child(frame.node_id, rx.peer, false);
+                if (child != NULL) {
+                    child->last_us = rx.received_us;
+                    child->rssi = rx.rssi;
+                }
+            }
+#endif
+        } else if (frame.msg_type == LINK_MSG_STATION_UPLINK) {
+            relay_uplink(&frame, &rx);
         } else if (frame.msg_type == LINK_MSG_STATION_DOWNLINK) {
             /* The payload IS an entire station-protocol link_frame_t, byte
              * for byte what apps/gateway/main.c read off its own USB-serial
@@ -2128,7 +2422,14 @@ static void service_the_link(void)
              * that other transport would drop a corrupt block. */
             link_frame_t station_frame;
             if (link_frame_decode(frame.payload, frame.payload_len, &station_frame)) {
-                dispatch_station_frame(&station_frame);
+                /* For a trap this board carries: passed on, only when it came
+                 * from the gateway itself. */
+                if (station_frame.node_id != self_node_id && gateway_paired && !via_relay &&
+                    memcmp(rx.peer, gateway_mac, TRIGGER_LINK_MAC_BYTES) == 0) {
+                    relay_downlink(station_frame.node_id, frame.payload, frame.payload_len,
+                                   frame.hops);
+                }
+                dispatch_station_frame(&station_frame); /* drops what is not this trap's */
             }
         }
 #endif /* STATION_LINK_GATEWAY */
@@ -2195,14 +2496,23 @@ static void check_release_liveness(void)
  * gateway genuinely stops answering, so a stale MAC is not kept forever. */
 static void check_gateway_liveness(void)
 {
+    const int64_t now = esp_timer_get_time();
     if (!gateway_paired) {
+        if (relay_offer_us != 0 && now - relay_offer_us >= (int64_t)RELAY_OFFER_WAIT_MS * 1000) {
+            pair_with(relay_offer_mac, true, relay_offer_node_id, relay_offer_rssi, now);
+        }
         return;
     }
-    if (peer_liveness_is_alive(&gateway_liveness, esp_timer_get_time())) {
-        return;
+    /* ESP-NOW's own acknowledgements notice a lost link within a few frames
+     * (heartbeats go every 5 s); the silence check covers a relay that still
+     * acknowledges but no longer answers, because it lost the gateway. */
+    if (trigger_link_watch_failures() >= PARENT_SEND_FAILURES) {
+        unpair("frames not acknowledged");
+    } else if (now - parent_contact_us > (int64_t)PARENT_SILENCE_MS * 1000) {
+        unpair("no answer");
+    } else if (!peer_liveness_is_alive(&gateway_liveness, now)) {
+        unpair("keepalive timeout");
     }
-    gateway_paired = false;
-    ESP_LOGW(TAG, "gateway stopped answering: station uplinks will be dropped until one is found again");
 }
 #endif /* STATION_LINK_GATEWAY */
 
@@ -2263,17 +2573,20 @@ static void maybe_ping_for_release(void)
 static void maybe_ping_for_gateway(void)
 {
     static int64_t last_ping_us = 0;
+    static int64_t last_probe_us = 0;
 
     const int64_t now = esp_timer_get_time();
-    const uint32_t period_ms = gateway_paired ? PEER_LIVENESS_KEEPALIVE_PERIOD_MS : REDISCOVER_EVERY_MS;
-    if (last_ping_us != 0 && (uint32_t)((now - last_ping_us) / 1000) < period_ms) {
-        return;
+    const uint32_t period_ms = gateway_paired ? GATEWAY_KEEPALIVE_MS : REDISCOVER_EVERY_MS;
+    if (last_ping_us == 0 || (uint32_t)((now - last_ping_us) / 1000) >= period_ms) {
+        last_ping_us = now;
+        trigger_link_send(gateway_paired ? gateway_mac : TRIGGER_LINK_BROADCAST,
+                          LINK_MSG_GATEWAY_HELLO, NULL, 0);
     }
-    last_ping_us = now;
-
-    if (gateway_paired) {
-        trigger_link_send(gateway_mac, LINK_MSG_GATEWAY_HELLO, NULL, 0);
-    } else {
+    /* Through a relay, keep asking whether the gateway itself answers: its
+     * GATEWAY_PRESENT switches this trap back to a direct link. */
+    if (gateway_paired && via_relay &&
+        (uint32_t)((now - last_probe_us) / 1000) >= DIRECT_PROBE_MS) {
+        last_probe_us = now;
         trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_GATEWAY_HELLO, NULL, 0);
     }
 }
@@ -2299,6 +2612,115 @@ static void forward_disarm_to_release(void)
         return;
     }
     trigger_link_send(release_mac, LINK_MSG_DISARM, NULL, 0);
+}
+#endif /* READER_LOCAL_SERVO */
+
+#ifdef READER_LOCAL_SERVO
+/* Into calibration: released first, through the same DISARM path the station
+ * uses (without the maintenance flag), so whatever the arm held is let go
+ * before anyone moves it. A calibrated trap drives to its saved released
+ * angle; an uncalibrated one does not move until the first MOVE, since any
+ * angle would be a guess. */
+static void enter_calibration(void)
+{
+    if (calibrating) {
+        return;
+    }
+    boot_arm_at_us = -1;
+    (void)apply_local_trap_disarm();
+    calibrating = true;
+    calibration_angle = -1;
+    if (trap_calibrated) {
+        calibration_angle = trap_cycle_angle(&local_cycle);
+        calibration_moved_us = esp_timer_get_time();
+    }
+    ESP_LOGI(TAG, "calibration: started from the station");
+}
+
+/* Out of calibration: released at the saved released angle, persisted, and,
+ * like a boot, armed on its own a few seconds later when calibrated and not
+ * disarmed for maintenance. The normal drive below takes the servo back
+ * (last_command_us restarts its window even if the angle did not change). */
+static void leave_calibration(void)
+{
+    if (!calibrating) {
+        return;
+    }
+    calibrating = false;
+    calibration_angle = -1;
+    trap_cycle_init(&local_cycle);
+    persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
+    const int64_t now_us = esp_timer_get_time();
+    last_command_us = now_us;
+    if (trap_calibrated && !maintenance_disarmed) {
+        boot_arm_at_us = now_us + 3000000;
+        ESP_LOGI(TAG, "calibration: finished -- arming on its own shortly");
+    } else {
+        ESP_LOGI(TAG, "calibration: finished, staying released");
+    }
+}
+
+/* One CALIBRATE, always answered with a CALIBRATION carrying its msg_id, so
+ * the station can resend until it sees the answer: every action is safe to
+ * repeat (MOVE is absolute, SAVE writes the same values). */
+static void handle_calibrate(const station_calibrate_t *cal, uint16_t msg_id)
+{
+    const int64_t now_us = esp_timer_get_time();
+    uint8_t result = STATION_CALIBRATION_OK;
+
+    switch (cal->action) {
+    case STATION_CALIBRATE_REPORT:
+        break;
+    case STATION_CALIBRATE_START:
+        enter_calibration();
+        break;
+    case STATION_CALIBRATE_MOVE:
+        if (cal->angle > 180) {
+            result = STATION_CALIBRATION_BAD_ANGLE;
+            break;
+        }
+        enter_calibration();
+        calibration_angle = cal->angle;
+        calibration_moved_us = now_us;
+        break;
+    case STATION_CALIBRATE_SAVE:
+        if (cal->released > 180 || cal->armed > 180) {
+            result = STATION_CALIBRATION_BAD_ANGLE;
+            break;
+        }
+        if (!trap_cycle_geometry_valid(cal->released, cal->armed)) {
+            result = STATION_CALIBRATION_BAD_GEOMETRY;
+            break;
+        }
+        enter_calibration();
+        if (trap_calibration_save(cal->released, cal->armed) != ESP_OK) {
+            result = STATION_CALIBRATION_SAVE_FAILED;
+            ESP_LOGW(TAG, "calibration: NVS refused released %u, armed %u",
+                     (unsigned)cal->released, (unsigned)cal->armed);
+            break;
+        }
+        trap_cycle_set_geometry(cal->released, cal->armed);
+        saved_released = cal->released;
+        saved_armed = cal->armed;
+        trap_calibrated = true;
+        /* trap_calibration_save() cleared the persisted trap state, the
+         * maintenance flag with it; RAM follows. */
+        maintenance_disarmed = false;
+        ESP_LOGI(TAG, "calibration: saved, released %u, armed %u", (unsigned)cal->released,
+                 (unsigned)cal->armed);
+        break;
+    case STATION_CALIBRATE_END:
+        leave_calibration();
+        break;
+    default:
+        result = STATION_CALIBRATION_UNKNOWN_ACTION;
+        break;
+    }
+
+    if (calibrating) {
+        calibration_last_command_us = now_us;
+    }
+    send_calibration_report(msg_id, cal->action, result);
 }
 #endif /* READER_LOCAL_SERVO */
 
@@ -2348,7 +2770,13 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * here: that guard exists to require a person at the trap, and
              * here the "person" is this call itself). Always obeyed: there is
              * no acceptance verdict left to switch on. */
-            if (!trap_calibrated) {
+            if (calibrating) {
+                /* Same refusal code as below: the station cancels the ARM. */
+                static const char reason[] = "en calibracion";
+                send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, (const uint8_t *)reason,
+                           (uint8_t)(sizeof(reason) - 1));
+                ESP_LOGW(TAG, "ARM downlink refused: this trap is being calibrated");
+            } else if (!trap_calibrated) {
                 /* Code 5 is the one the station treats as a refusal: it
                  * cancels the pending ARM instead of resending it forever. */
                 static const char reason[] = "sin calibrar";
@@ -2479,6 +2907,14 @@ static void dispatch_station_frame(const link_frame_t *frame)
                 have_last_fired_tag = false;
                 ESP_LOGI(TAG, "capture answered in the app: the last tag can fire the trap again");
             }
+#endif
+        }
+    } else if (frame->msg_type == STATION_MSG_CALIBRATE) {
+        /* Only the single-board trap has a latch of its own to calibrate. */
+        station_calibrate_t cal;
+        if (station_decode_calibrate(frame->payload, frame->payload_len, &cal)) {
+#ifdef READER_LOCAL_SERVO
+            handle_calibrate(&cal, frame->msg_id);
 #endif
         }
     } else if (frame->msg_type == STATION_MSG_TIME_SYNC) {
@@ -3482,6 +3918,9 @@ void reader_main(void)
         maybe_send_hello();
         if (hello_announce_first_attempt_sent(&hello)) {
             maybe_send_heartbeat();
+#ifdef STATION_LINK_GATEWAY
+            maybe_send_link_report();
+#endif
         }
 #endif
 #ifdef READER_LOCAL_SERVO
@@ -3502,7 +3941,14 @@ void reader_main(void)
                 boot_arm_at_us = -1;
                 apply_local_trap_arm();
             }
-            if (trap_calibrated &&
+            if (calibrating &&
+                cycle_now_us - calibration_last_command_us >= CALIBRATION_IDLE_EXIT_US) {
+                ESP_LOGW(TAG, "calibration: 10 min with nothing from the station -- leaving it");
+                leave_calibration();
+                send_calibration_report(0, STATION_CALIBRATION_UNSOLICITED,
+                                        STATION_CALIBRATION_OK);
+            }
+            if (trap_calibrated && !calibrating &&
                 local_trap_should_rearm(trap_cycle_state(&local_cycle), maintenance_disarmed,
                                         (uint32_t)((cycle_now_us - released_at_us) / 1000))) {
                 ESP_LOGI(TAG, "trap: re-arming on its own after the release");
@@ -3546,40 +3992,55 @@ void reader_main(void)
          * from what this firmware already believed -- see local_trap_servo_
          * should_be_driven()'s own ms_since_command comment for the bench
          * fault this exists to fix). */
-        const int servo_angle_now = trap_cycle_angle(&local_cycle);
-        const int64_t now_us = esp_timer_get_time();
-        if (servo_angle_now != last_servo_angle) {
-            last_servo_angle = servo_angle_now;
-            last_servo_move_us = now_us;
-        }
-        if (trap_calibrated && local_trap_servo_should_be_driven(
-                trap_cycle_state(&local_cycle),
-                (uint32_t)((now_us - last_servo_move_us) / 1000),
-                (uint32_t)((now_us - last_command_us) / 1000))) {
-            /* Logged only on the IDLE/ARMED/FIRED -> driven edge, never per
-             * loop pass (this runs every 50 ms; servo_driven already latches
-             * true for as long as the drive holds, so this is a real
-             * transition, not a re-affirmation). "state is reported, never
-             * assumed": the multimeter reading on this pin was inconclusive
-             * (0.1 V measured, ~0 V expected released -- probably boost-
-             * converter noise, but "probably" is not "measured"), so the
-             * firmware says outright whether it is driving. */
-            if (!servo_driven) {
-                ESP_LOGI(TAG, "servo: PWM resumed, cycle state %d, angle %d",
+        if (calibrating) {
+            /* The station's angle, held for one settle window after each
+             * MOVE and then unpowered, the trap's own drive rule. */
+            const int64_t cal_now_us = esp_timer_get_time();
+            if (calibration_angle >= 0 &&
+                cal_now_us - calibration_moved_us < (int64_t)LOCAL_TRAP_SETTLE_MS * 1000) {
+                servo_write(calibration_angle);
+                servo_driven = true;
+            } else if (servo_driven) {
+                servo_release();
+                servo_driven = false;
+                ESP_LOGI(TAG, "calibration: servo at %d, PWM released", calibration_angle);
+            }
+        } else {
+            const int servo_angle_now = trap_cycle_angle(&local_cycle);
+            const int64_t now_us = esp_timer_get_time();
+            if (servo_angle_now != last_servo_angle) {
+                last_servo_angle = servo_angle_now;
+                last_servo_move_us = now_us;
+            }
+            if (trap_calibrated && local_trap_servo_should_be_driven(
+                    trap_cycle_state(&local_cycle),
+                    (uint32_t)((now_us - last_servo_move_us) / 1000),
+                    (uint32_t)((now_us - last_command_us) / 1000))) {
+                /* Logged only on the IDLE/ARMED/FIRED -> driven edge, never per
+                 * loop pass (this runs every 50 ms; servo_driven already latches
+                 * true for as long as the drive holds, so this is a real
+                 * transition, not a re-affirmation). "state is reported, never
+                 * assumed": the multimeter reading on this pin was inconclusive
+                 * (0.1 V measured, ~0 V expected released -- probably boost-
+                 * converter noise, but "probably" is not "measured"), so the
+                 * firmware says outright whether it is driving. */
+                if (!servo_driven) {
+                    ESP_LOGI(TAG, "servo: PWM resumed, cycle state %d, angle %d",
+                             (int)trap_cycle_state(&local_cycle), servo_angle_now);
+                }
+                servo_write(servo_angle_now);
+                servo_driven = true;
+            } else if (servo_driven) {
+                servo_release();
+                servo_driven = false;
+                /* A release while ARMED is this mechanism's own correct, expected
+                 * behaviour (commit 6773e51): it latches over-centre, verified on
+                 * the bench 2026-09-27 by de-energising the servo with the trap
+                 * armed, repeatedly, and watching it stay put with no signal at
+                 * all. Not a fault, so this is ESP_LOGI, not a warning. */
+                ESP_LOGI(TAG, "servo: PWM released, cycle state %d, angle %d",
                          (int)trap_cycle_state(&local_cycle), servo_angle_now);
             }
-            servo_write(servo_angle_now);
-            servo_driven = true;
-        } else if (servo_driven) {
-            servo_release();
-            servo_driven = false;
-            /* A release while ARMED is this mechanism's own correct, expected
-             * behaviour (commit 6773e51): it latches over-centre, verified on
-             * the bench 2026-09-27 by de-energising the servo with the trap
-             * armed, repeatedly, and watching it stay put with no signal at
-             * all. Not a fault, so this is ESP_LOGI, not a warning. */
-            ESP_LOGI(TAG, "servo: PWM released, cycle state %d, angle %d",
-                     (int)trap_cycle_state(&local_cycle), servo_angle_now);
         }
 
         local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);

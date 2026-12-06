@@ -71,15 +71,13 @@ static void test_an_unacknowledged_hello_is_retried_not_dropped(void)
     TEST_ASSERT_TRUE(hello_announce_should_send(&st, 1000000)); /* backoff elapsed: retry due */
 }
 
-/* ---- Backoff escalates 1, 2, 4, 8, then 30 s repeating, never resetting on
+/* ---- Backoff escalates 1, 2, 4, 8, then 5 s repeating, never resetting on
  * its own (there is no "success" here short of an ACK) ---------------------
  *
- * Kill: a backoff step that keeps escalating past the 30 s entry, or one
+ * Kill: a backoff step that keeps escalating past the last entry, or one
  * that never escalates at all (flat 1 s every retry), makes one of the
- * boundaries below wrong -- confirmed live for both directions, the same
- * shape station_link_state's own escalation test already proves for
- * reconnects. */
-static void test_backoff_escalates_one_two_four_eight_then_thirty_repeating(void)
+ * boundaries below wrong. The last entry was 30 s until 2026-12-05. */
+static void test_backoff_escalates_one_two_four_eight_then_five_repeating(void)
 {
     hello_announce_t st;
     hello_announce_init(&st);
@@ -105,15 +103,44 @@ static void test_backoff_escalates_one_two_four_eight_then_thirty_repeating(void
     t += 8000000;
     TEST_ASSERT_TRUE(hello_announce_should_send(&st, t));
 
-    hello_announce_note_sent(&st, 5, t); /* step 4: waits 30 s */
-    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t + 29999999));
-    t += 30000000;
+    hello_announce_note_sent(&st, 5, t); /* step 4: waits 5 s */
+    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t + 4999999));
+    t += 5000000;
     TEST_ASSERT_TRUE(hello_announce_should_send(&st, t));
 
-    hello_announce_note_sent(&st, 6, t); /* step 5: still 30 s, capped */
-    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t + 29999999));
-    t += 30000000;
+    hello_announce_note_sent(&st, 6, t); /* step 5: still 5 s, capped */
+    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t + 4999999));
+    t += 5000000;
     TEST_ASSERT_TRUE(hello_announce_should_send(&st, t));
+}
+
+/* ---- send_now(): the way to the station just opened -------------------- */
+
+static void test_send_now_makes_a_waiting_hello_due_and_restarts_the_backoff(void)
+{
+    hello_announce_t st;
+    hello_announce_init(&st);
+    int64_t t = 0;
+    for (uint16_t id = 1; id <= 5; id++) {
+        hello_announce_note_sent(&st, id, t); /* climbs to the last step */
+        t += 1000;
+    }
+    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t));
+    hello_announce_send_now(&st);
+    TEST_ASSERT_TRUE(hello_announce_should_send(&st, t));
+    hello_announce_note_sent(&st, 6, t); /* back to step 0: 1 s */
+    TEST_ASSERT_FALSE(hello_announce_should_send(&st, t + 999999));
+    TEST_ASSERT_TRUE(hello_announce_should_send(&st, t + 1000000));
+}
+
+static void test_send_now_after_the_ack_changes_nothing(void)
+{
+    hello_announce_t st;
+    hello_announce_init(&st);
+    hello_announce_note_sent(&st, 7, 0);
+    TEST_ASSERT_TRUE(hello_announce_on_ack(&st, 7));
+    hello_announce_send_now(&st);
+    TEST_ASSERT_FALSE(hello_announce_should_send(&st, 0));
 }
 
 /* ---- Acknowledgement: closes the retry loop, exactly, and only, on match - */
@@ -273,7 +300,9 @@ int main(void)
     RUN_TEST(test_a_freshly_initialised_hello_is_due_to_send_immediately);
     RUN_TEST(test_note_sent_marks_the_first_attempt_as_sent);
     RUN_TEST(test_an_unacknowledged_hello_is_retried_not_dropped);
-    RUN_TEST(test_backoff_escalates_one_two_four_eight_then_thirty_repeating);
+    RUN_TEST(test_backoff_escalates_one_two_four_eight_then_five_repeating);
+    RUN_TEST(test_send_now_makes_a_waiting_hello_due_and_restarts_the_backoff);
+    RUN_TEST(test_send_now_after_the_ack_changes_nothing);
     RUN_TEST(test_on_ack_with_matching_msg_id_acknowledges_and_stops_retrying);
     RUN_TEST(test_on_ack_with_a_mismatched_msg_id_does_not_acknowledge);
     RUN_TEST(test_on_ack_is_safe_to_call_twice_for_the_same_hello);

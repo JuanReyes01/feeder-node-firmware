@@ -1070,6 +1070,138 @@ static void test_msg_id_sequence_wraps_like_any_uint16(void)
     TEST_ASSERT_EQUAL_UINT16(0x0000, station_msg_id_seq_next(&seq));
 }
 
+/* ---- CALIBRATE (0x89) / CALIBRATION (0x08) --------------------------------
+ * Pinned against the station's own feeder_station.domain.payloads
+ * encode_calibrate()/decode_calibration() (tests/domain/test_payloads.py
+ * uses the same bytes). */
+
+static void test_calibrate_move_carries_an_absolute_angle(void)
+{
+    const uint8_t move_72[] = {0x02, 0x48, 0x00, 0x00};
+    station_calibrate_t c;
+    TEST_ASSERT_TRUE(station_decode_calibrate(move_72, sizeof(move_72), &c));
+    TEST_ASSERT_EQUAL_UINT8(STATION_CALIBRATE_MOVE, c.action);
+    TEST_ASSERT_EQUAL_UINT8(72, c.angle);
+}
+
+static void test_calibrate_save_carries_both_angles(void)
+{
+    const uint8_t save_70_50[] = {0x03, 0x00, 0x46, 0x32};
+    station_calibrate_t c;
+    TEST_ASSERT_TRUE(station_decode_calibrate(save_70_50, sizeof(save_70_50), &c));
+    TEST_ASSERT_EQUAL_UINT8(STATION_CALIBRATE_SAVE, c.action);
+    TEST_ASSERT_EQUAL_UINT8(70, c.released);
+    TEST_ASSERT_EQUAL_UINT8(50, c.armed);
+}
+
+static void test_calibrate_rejects_a_payload_that_is_not_exactly_four_bytes(void)
+{
+    const uint8_t five[] = {0x02, 0x48, 0x00, 0x00, 0x00};
+    station_calibrate_t c;
+    TEST_ASSERT_FALSE(station_decode_calibrate(five, 3, &c));
+    TEST_ASSERT_FALSE(station_decode_calibrate(five, sizeof(five), &c));
+    TEST_ASSERT_FALSE(station_decode_calibrate(NULL, 4, &c));
+}
+
+/* The node has to answer an action it does not know (UNKNOWN_ACTION), so
+ * decoding must not be what refuses it. */
+static void test_calibrate_decodes_an_action_this_firmware_does_not_know(void)
+{
+    const uint8_t future[] = {0x09, 0x00, 0x00, 0x00};
+    station_calibrate_t c;
+    TEST_ASSERT_TRUE(station_decode_calibrate(future, sizeof(future), &c));
+    TEST_ASSERT_EQUAL_UINT8(9, c.action);
+}
+
+static void test_calibration_answer_matches_the_stations_decoder(void)
+{
+    const station_calibration_t report = {
+        .answers_msg_id = 0x1234,
+        .action = STATION_CALIBRATE_MOVE,
+        .result = STATION_CALIBRATION_OK,
+        .calibrating = 1,
+        .angle = 72,
+        .released = 70,
+        .armed = 50,
+    };
+    const uint8_t expected[] = {0x34, 0x12, 0x02, 0x00, 0x01, 0x48, 0x46, 0x32};
+    uint8_t out[STATION_CALIBRATION_PAYLOAD_BYTES];
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), station_encode_calibration(&report, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, out, sizeof(expected));
+}
+
+static void test_calibration_unsolicited_from_an_uncalibrated_trap(void)
+{
+    const station_calibration_t report = {
+        .answers_msg_id = 0,
+        .action = STATION_CALIBRATION_UNSOLICITED,
+        .result = STATION_CALIBRATION_OK,
+        .calibrating = 0,
+        .angle = STATION_CALIBRATION_NONE,
+        .released = STATION_CALIBRATION_NONE,
+        .armed = STATION_CALIBRATION_NONE,
+    };
+    const uint8_t expected[] = {0x00, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF};
+    uint8_t out[STATION_CALIBRATION_PAYLOAD_BYTES];
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), station_encode_calibration(&report, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, out, sizeof(expected));
+}
+
+static void test_calibration_refuses_a_buffer_that_is_too_small(void)
+{
+    const station_calibration_t report = {0};
+    uint8_t out[STATION_CALIBRATION_PAYLOAD_BYTES - 1];
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_calibration(&report, out, sizeof(out)));
+}
+
+/* ---- LINK_REPORT (0x09) ---------------------------------------------------
+ * Pinned against feeder_station.domain.payloads.decode_link_report()
+ * (tests/domain/test_payloads.py uses the same bytes). */
+
+static void test_link_report_through_a_relay_with_one_child(void)
+{
+    station_link_report_t report = {
+        .reason = STATION_LINK_CHANGED,
+        .via_relay = 1,
+        .parent = 0x9AB4,
+        .parent_rssi = -67,
+        .child_count = 1,
+    };
+    report.children[0].node_id = 0x363C;
+    report.children[0].rssi = -80;
+    report.children[0].frames = 12;
+    const uint8_t expected[] = {0x01, 0x01, 0xB4, 0x9A, 0xBD, 0x01, 0x3C, 0x36, 0xB0, 0x0C, 0x00};
+    uint8_t out[64];
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), station_encode_link_report(&report, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, out, sizeof(expected));
+}
+
+static void test_link_report_direct_with_nothing_to_relay(void)
+{
+    const station_link_report_t report = {
+        .reason = STATION_LINK_PERIODIC,
+        .via_relay = 0,
+        .parent = 0,
+        .parent_rssi = -60,
+        .child_count = 0,
+    };
+    const uint8_t expected[] = {0x00, 0x00, 0x00, 0x00, 0xC4, 0x00};
+    uint8_t out[64];
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), station_encode_link_report(&report, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, out, sizeof(expected));
+}
+
+static void test_link_report_refuses_too_many_children_or_a_short_buffer(void)
+{
+    station_link_report_t report = {0};
+    uint8_t out[64];
+    report.child_count = STATION_LINK_REPORT_MAX_CHILDREN + 1;
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_link_report(&report, out, sizeof(out)));
+    report.child_count = 1;
+    TEST_ASSERT_EQUAL_size_t(0, station_encode_link_report(&report, out, 10));
+    TEST_ASSERT_EQUAL_size_t(11, station_encode_link_report(&report, out, 11));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1141,5 +1273,15 @@ int main(void)
     RUN_TEST(test_armed_but_no_target_match_does_not_fire);
     RUN_TEST(test_msg_id_sequence_starts_at_one_and_increments);
     RUN_TEST(test_msg_id_sequence_wraps_like_any_uint16);
+    RUN_TEST(test_calibrate_move_carries_an_absolute_angle);
+    RUN_TEST(test_calibrate_save_carries_both_angles);
+    RUN_TEST(test_calibrate_rejects_a_payload_that_is_not_exactly_four_bytes);
+    RUN_TEST(test_calibrate_decodes_an_action_this_firmware_does_not_know);
+    RUN_TEST(test_calibration_answer_matches_the_stations_decoder);
+    RUN_TEST(test_calibration_unsolicited_from_an_uncalibrated_trap);
+    RUN_TEST(test_calibration_refuses_a_buffer_that_is_too_small);
+    RUN_TEST(test_link_report_through_a_relay_with_one_child);
+    RUN_TEST(test_link_report_direct_with_nothing_to_relay);
+    RUN_TEST(test_link_report_refuses_too_many_children_or_a_short_buffer);
     return UNITY_END();
 }

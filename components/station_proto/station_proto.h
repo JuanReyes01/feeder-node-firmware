@@ -40,6 +40,12 @@
  * also sent unsolicited right after a SET_TARGETS is fully applied -- see
  * station_encode_targets()'s own header comment further down. */
 #define STATION_MSG_TARGETS   0x07
+/* Added 2026-12-05: answers every CALIBRATE (0x89) and is also sent
+ * unsolicited after each HELLO -- see the CALIBRATE section below. */
+#define STATION_MSG_CALIBRATION 0x08
+/* Added 2026-12-05: how this trap reaches the gateway (directly or through a
+ * relay trap) and which traps it relays for -- see the LINK_REPORT section. */
+#define STATION_MSG_LINK_REPORT 0x09
 
 /* Downlink message types, messages.md "Downlink, station to node". */
 #define STATION_MSG_ARM         0x81
@@ -57,6 +63,9 @@
  * instead of waiting out LOCAL_TRAP_SAME_TAG_HOLDOFF_MS. See
  * station_decode_resolve_capture(). */
 #define STATION_MSG_RESOLVE_CAPTURE 0x88
+/* Added 2026-12-05: latch calibration from the station, answered with
+ * CALIBRATION (0x08). See the CALIBRATE section below. */
+#define STATION_MSG_CALIBRATE 0x89
 
 /* messages.md lists 0x7F ACK under BOTH the uplink and downlink catalogues,
  * identical payload shape either way: a node ACKs a downlink command it was
@@ -519,6 +528,108 @@ typedef struct {
  * exactly STATION_TIME_SYNC_PAYLOAD_BYTES long, the same discipline
  * station_decode_arm() applies to its own four-byte payload. */
 bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out);
+
+/* ---- Downlink: CALIBRATE (0x89) / uplink: CALIBRATION (0x08) -------------
+ * Added 2026-12-05 (messages.md): the station calibrates a trap's latch over
+ * the radio, the same jog-and-save [env:calibrate] does over USB, which stays
+ * as the fallback.
+ *
+ * CALIBRATE: action (1), angle (1), released (1), armed (1). MOVE reads
+ * `angle`, SAVE reads `released`/`armed`; the other actions send 0 there and
+ * the node ignores them. MOVE carries an absolute angle, so a resent MOVE
+ * never moves the servo any further than the first one did.
+ *
+ * CALIBRATION: answers_msg_id (2), action (1), result (1), calibrating (1),
+ * angle (1), released (1), armed (1). answers_msg_id is the msg_id of the
+ * CALIBRATE it answers, so the station can match a reply to the request it
+ * sent; 0 with action STATION_CALIBRATION_UNSOLICITED when nothing asked.
+ * `angle` is the last angle commanded in calibration (STATION_CALIBRATION_
+ * NONE before the first MOVE); released/armed are the angles saved on the
+ * trap, STATION_CALIBRATION_NONE while it has none. */
+#define STATION_CALIBRATE_PAYLOAD_BYTES   4
+#define STATION_CALIBRATION_PAYLOAD_BYTES 8
+
+#define STATION_CALIBRATE_REPORT 0 /* only answer */
+#define STATION_CALIBRATE_START  1 /* enter calibration: releases, never arms or fires */
+#define STATION_CALIBRATE_MOVE   2 /* drive the servo to `angle` (enters calibration too) */
+#define STATION_CALIBRATE_SAVE   3 /* store released/armed in NVS */
+#define STATION_CALIBRATE_END    4 /* leave calibration */
+
+#define STATION_CALIBRATION_UNSOLICITED 0xFF /* `action` of a report nothing asked for */
+#define STATION_CALIBRATION_NONE        0xFF /* no angle */
+
+#define STATION_CALIBRATION_OK             0
+#define STATION_CALIBRATION_BAD_ANGLE      1 /* outside 0-180 */
+#define STATION_CALIBRATION_BAD_GEOMETRY   2 /* released and armed too close */
+#define STATION_CALIBRATION_SAVE_FAILED    3 /* NVS refused the write */
+#define STATION_CALIBRATION_UNKNOWN_ACTION 4
+
+typedef struct {
+    uint8_t action; /* STATION_CALIBRATE_* */
+    uint8_t angle;
+    uint8_t released;
+    uint8_t armed;
+} station_calibrate_t;
+
+/* Decodes a CALIBRATE payload. Returns false for anything that is not
+ * exactly STATION_CALIBRATE_PAYLOAD_BYTES long. An action this firmware does
+ * not know still decodes: the node answers it with
+ * STATION_CALIBRATION_UNKNOWN_ACTION rather than leaving the station waiting. */
+bool station_decode_calibrate(const uint8_t *payload, size_t len, station_calibrate_t *out);
+
+typedef struct {
+    uint16_t answers_msg_id;
+    uint8_t  action;      /* STATION_CALIBRATE_* or STATION_CALIBRATION_UNSOLICITED */
+    uint8_t  result;      /* STATION_CALIBRATION_OK or a refusal */
+    uint8_t  calibrating; /* 1 while in calibration */
+    uint8_t  angle;
+    uint8_t  released;
+    uint8_t  armed;
+} station_calibration_t;
+
+/* Encodes a CALIBRATION payload. Returns STATION_CALIBRATION_PAYLOAD_BYTES,
+ * or 0 if out_cap is too small. */
+size_t station_encode_calibration(const station_calibration_t *report, uint8_t *out,
+                                  size_t out_cap);
+
+/* ---- Uplink: LINK_REPORT (0x09) -------------------------------------------
+ * Added 2026-12-05 (messages.md): one-hop relaying. A trap that cannot reach
+ * the gateway sends through a trap that can; this says, every
+ * STATION_LINK_REPORT_PERIOD and at once on every change, which way this
+ * trap goes and who it carries.
+ *
+ * reason (1), via_relay (1), parent (2), parent_rssi (1), child_count (1),
+ * then child_count x [node_id (2), rssi (1), frames (2)]. parent is the
+ * relay's node_id, 0 for the gateway itself. RSSI is dBm as a signed byte,
+ * 0 when unknown: parent_rssi is the last frame heard from the parent, a
+ * child's rssi the last frame heard from that child. frames counts what was
+ * relayed for that child since the previous report. */
+#define STATION_LINK_PERIODIC 0
+#define STATION_LINK_CHANGED  1
+
+#define STATION_LINK_REPORT_MAX_CHILDREN 8
+#define STATION_LINK_REPORT_HEADER_BYTES 6
+#define STATION_LINK_REPORT_CHILD_BYTES  5
+
+typedef struct {
+    uint16_t node_id;
+    int8_t   rssi;
+    uint16_t frames;
+} station_link_child_t;
+
+typedef struct {
+    uint8_t              reason;    /* STATION_LINK_PERIODIC / _CHANGED */
+    uint8_t              via_relay; /* 1 when parent is a relay trap */
+    uint16_t             parent;    /* the relay's node_id, 0 for the gateway */
+    int8_t               parent_rssi;
+    uint8_t              child_count;
+    station_link_child_t children[STATION_LINK_REPORT_MAX_CHILDREN];
+} station_link_report_t;
+
+/* Encodes a LINK_REPORT payload. Returns its length, or 0 when child_count
+ * exceeds STATION_LINK_REPORT_MAX_CHILDREN or out_cap is too small. */
+size_t station_encode_link_report(const station_link_report_t *report, uint8_t *out,
+                                  size_t out_cap);
 
 /* ---- Shared: ACK (0x7F), decode only --------------------------------------
  * Field order, messages.md: acked_msg_id(2), status(1) -- identical shape in

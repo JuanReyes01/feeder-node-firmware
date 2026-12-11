@@ -18,30 +18,39 @@
  *       return [(n >> (8 * i)) & 0xFF for i in range(width)]
  *
  *   def hb_bytes(state, battery_mv, clock_epoch, clock_source,
- *                targets_version, reads_today, last_read_epoch):
+ *                targets_version, reads_today, last_read_epoch,
+ *                flags, pause_at_utc_min):
  *       b = ([state] + le(battery_mv, 2) + le(clock_epoch, 4) + [clock_source]
  *            + le(targets_version, 2) + le(reads_today, 2)
- *            + le(last_read_epoch, 4))
- *       assert len(b) == 16
+ *            + le(last_read_epoch, 4) + [flags] + le(pause_at_utc_min, 2))
+ *       assert len(b) == 19
  *       return bytes(b)
  *
- *   def cap_bytes(tag, epoch, state_after):
- *       b = list(tag) + le(epoch, 4) + [state_after]
- *       assert len(b) == 12
+ *   def cap_bytes(tag, epoch, state_after, cause):
+ *       b = list(tag) + le(epoch, 4) + [state_after, cause]
+ *       assert len(b) == 13
  *       return bytes(b)
  *
- *   hb_a = hb_bytes(2, 4090, 1735000000, 1, 7, 42, 1735000500)
+ *   hb_a = hb_bytes(2, 4090, 1735000000, 1, 7, 42, 1735000500, 1, 1320)
  *   print("HB_A", [hex(x) for x in hb_a], p.decode_heartbeat(hb_a))
  *
- *   hb_b = hb_bytes(0, 0, 0, 0, 0, 0, 0)
+ *   hb_b = hb_bytes(0, 0, 0, 0, 0, 0, 0, 0, 0xFFFF)
  *   print("HB_B", [hex(x) for x in hb_b], p.decode_heartbeat(hb_b))
  *
- *   hb_c = hb_bytes(1, 0, 0, 0, 0, 3, 0)
+ *   hb_c = hb_bytes(1, 0, 0, 0, 0, 3, 0, 0, 1320)
  *   print("HB_C", [hex(x) for x in hb_c], p.decode_heartbeat(hb_c))
  *
  *   tag = bytes([0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06])
- *   cap_a = cap_bytes(tag, 1735000600, 2)
+ *   cap_a = cap_bytes(tag, 1735000600, 2, 0)
  *   print("CAP_A", [hex(x) for x in cap_a], p.decode_captured(cap_a))
+ *
+ *   cap_m = cap_bytes(bytes(7), 1735000600, 2, 1)
+ *   print("CAP_M", [hex(x) for x in cap_m], p.decode_captured(cap_m))
+ *
+ *   print("SC_ON", [hex(x) for x in p.encode_set_capture(capture=1, pause_at_utc_min=1320)])
+ *   print("SC_PAUSE", [hex(x) for x in p.encode_set_capture(capture=0, pause_at_utc_min=None)])
+ *   print("SC_KEEP", [hex(x) for x in p.encode_set_capture(capture=0xFF, pause_at_utc_min=0)])
+ *   print("CLOSE_A", [hex(x) for x in p.encode_close_now(close_id=0x1234)])
  *
  *   print("ARM_A", [hex(x) for x in p.encode_arm(expires_epoch=0)])
  *   print("ARM_B", [hex(x) for x in p.encode_arm(expires_epoch=1735003600)])
@@ -151,16 +160,19 @@ static void test_ack_rejects_a_payload_that_is_not_exactly_three_bytes(void)
 static const uint8_t HB_A[] = {
     0x02, 0xFA, 0x0F, 0xC0, 0xFF, 0x69, 0x67, 0x01,
     0x07, 0x00, 0x2A, 0x00, 0xB4, 0x01, 0x6A, 0x67,
+    0x01, 0x28, 0x05,
 };
 
 static const uint8_t HB_B[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xFF, 0xFF,
 };
 
 static const uint8_t HB_C[] = {
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x28, 0x05,
 };
 
 static void test_heartbeat_matches_the_stations_decoder_field_by_field(void)
@@ -169,6 +181,7 @@ static void test_heartbeat_matches_the_stations_decoder_field_by_field(void)
         .state = STATION_STATE_FIRED, .battery_mv = 4090,
         .clock_epoch = 1735000000, .clock_source = STATION_CLOCK_RTC,
         .targets_version = 7, .reads_today = 42, .last_read_epoch = 1735000500,
+        .flags = STATION_HEARTBEAT_FLAG_CAPTURING, .pause_at_utc_min = 1320,
     };
     size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
     TEST_ASSERT_EQUAL_size_t(STATION_HEARTBEAT_PAYLOAD_BYTES, len);
@@ -184,6 +197,7 @@ static void test_heartbeat_at_boot_reports_no_battery_and_no_clock(void)
         .state = STATION_STATE_IDLE, .battery_mv = 0,
         .clock_epoch = 0, .clock_source = STATION_CLOCK_UNSET,
         .targets_version = 0, .reads_today = 0, .last_read_epoch = 0,
+        .flags = 0, .pause_at_utc_min = STATION_PAUSE_AT_NONE,
     };
     size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
     TEST_ASSERT_EQUAL_size_t(sizeof(HB_B), len);
@@ -196,6 +210,7 @@ static void test_heartbeat_while_armed_still_reports_no_battery_and_no_clock(voi
         .state = STATION_STATE_ARMED, .battery_mv = 0,
         .clock_epoch = 0, .clock_source = STATION_CLOCK_UNSET,
         .targets_version = 0, .reads_today = 3, .last_read_epoch = 0,
+        .flags = 0, .pause_at_utc_min = 1320,
     };
     size_t len = station_encode_heartbeat(&hb, out, sizeof(out));
     TEST_ASSERT_EQUAL_size_t(sizeof(HB_C), len);
@@ -213,7 +228,12 @@ static void test_heartbeat_refuses_a_buffer_that_does_not_fit(void)
 
 static const uint8_t CAP_A[] = {
     0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06,
-    0x18, 0x02, 0x6A, 0x67, 0x02,
+    0x18, 0x02, 0x6A, 0x67, 0x02, 0x00,
+};
+
+static const uint8_t CAP_M[] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x18, 0x02, 0x6A, 0x67, 0x02, 0x01,
 };
 
 static void test_captured_matches_the_stations_decoder_field_by_field(void)
@@ -222,11 +242,84 @@ static void test_captured_matches_the_stations_decoder_field_by_field(void)
         .tag = {0x03, 0x84, 0x19, 0x9C, 0x87, 0xEC, 0x06},
         .epoch = 1735000600,
         .state_after = STATION_STATE_FIRED,
+        .cause = STATION_CAUSE_TARGET_LIST,
     };
     size_t len = station_encode_captured(&cap, out, sizeof(out));
     TEST_ASSERT_EQUAL_size_t(STATION_CAPTURED_PAYLOAD_BYTES, len);
     TEST_ASSERT_EQUAL_size_t(sizeof(CAP_A), len);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(CAP_A, out, sizeof(CAP_A));
+}
+
+static void test_manual_close_with_no_tag_matches_the_stations_decoder(void)
+{
+    const station_captured_t cap = {
+        .tag = {0},
+        .epoch = 1735000600,
+        .state_after = STATION_STATE_FIRED,
+        .cause = STATION_CAUSE_MANUAL,
+    };
+    size_t len = station_encode_captured(&cap, out, sizeof(out));
+    TEST_ASSERT_EQUAL_size_t(sizeof(CAP_M), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(CAP_M, out, sizeof(CAP_M));
+}
+
+/* ---- SET_CAPTURE / CLOSE_NOW: the station's own encoders ---------------- */
+
+static const uint8_t SC_ON[] = {0x01, 0x28, 0x05};
+static const uint8_t SC_PAUSE[] = {0x00, 0xFF, 0xFF};
+static const uint8_t SC_KEEP[] = {0xFF, 0x00, 0x00};
+static const uint8_t CLOSE_A[] = {0x34, 0x12};
+
+static void test_set_capture_decodes_the_stations_own_encoder(void)
+{
+    station_set_capture_t sc;
+    TEST_ASSERT_TRUE(station_decode_set_capture(SC_ON, sizeof(SC_ON), &sc));
+    TEST_ASSERT_EQUAL_UINT8(STATION_CAPTURE_ON, sc.capture);
+    TEST_ASSERT_EQUAL_UINT16(1320, sc.pause_at_utc_min);
+
+    TEST_ASSERT_TRUE(station_decode_set_capture(SC_PAUSE, sizeof(SC_PAUSE), &sc));
+    TEST_ASSERT_EQUAL_UINT8(STATION_CAPTURE_PAUSE, sc.capture);
+    TEST_ASSERT_EQUAL_UINT16(STATION_PAUSE_AT_NONE, sc.pause_at_utc_min);
+
+    TEST_ASSERT_TRUE(station_decode_set_capture(SC_KEEP, sizeof(SC_KEEP), &sc));
+    TEST_ASSERT_EQUAL_UINT8(STATION_CAPTURE_KEEP, sc.capture);
+    TEST_ASSERT_EQUAL_UINT16(0, sc.pause_at_utc_min);
+}
+
+static void test_set_capture_rejects_any_other_length(void)
+{
+    station_set_capture_t sc;
+    const uint8_t four[] = {0x01, 0x28, 0x05, 0x00};
+    TEST_ASSERT_FALSE(station_decode_set_capture(SC_ON, 2, &sc));
+    TEST_ASSERT_FALSE(station_decode_set_capture(four, sizeof(four), &sc));
+    TEST_ASSERT_FALSE(station_decode_set_capture(NULL, 0, &sc));
+}
+
+/* feeder-field-station payloads.HEARTBEAT_FLAG_*: the station reads these
+ * bits by value, so they are pinned here. */
+static void test_heartbeat_flag_bits_match_the_station(void)
+{
+    TEST_ASSERT_EQUAL_HEX8(0x01, STATION_HEARTBEAT_FLAG_CAPTURING);
+    TEST_ASSERT_EQUAL_HEX8(0x02, STATION_HEARTBEAT_FLAG_ARMING);
+    TEST_ASSERT_EQUAL_HEX8(0x04, STATION_HEARTBEAT_FLAG_CALIBRATING);
+    TEST_ASSERT_EQUAL_HEX8(0x08, STATION_HEARTBEAT_FLAG_MAINTENANCE);
+}
+
+static void test_close_now_decodes_the_stations_own_encoder(void)
+{
+    station_close_now_t c;
+    TEST_ASSERT_TRUE(station_decode_close_now(CLOSE_A, sizeof(CLOSE_A), &c));
+    TEST_ASSERT_EQUAL_UINT16(0x1234, c.close_id);
+}
+
+static void test_close_now_rejects_id_zero_and_any_other_length(void)
+{
+    station_close_now_t c;
+    const uint8_t zero[] = {0x00, 0x00};
+    const uint8_t three[] = {0x34, 0x12, 0x00};
+    TEST_ASSERT_FALSE(station_decode_close_now(zero, sizeof(zero), &c));
+    TEST_ASSERT_FALSE(station_decode_close_now(three, sizeof(three), &c));
+    TEST_ASSERT_FALSE(station_decode_close_now(CLOSE_A, 1, &c));
 }
 
 static void test_captured_refuses_a_buffer_that_does_not_fit(void)
@@ -849,8 +942,8 @@ static void test_reset_while_armed_does_not_disarm_the_trap(void)
 }
 
 /* ---- Mirroring a physical re-arm: a report, not a command ---------------
- * apply_release_state() (apps/reader/main.c) is the release's RELEASE_STATE
- * mirrored into this node's own state -- not a downlink command -- so it
+ * local_trap_sync_node_state() (components/local_trap) mirrors the trap's own
+ * cycle into this node's state -- not a downlink command -- so it
  * must not run into station_node_state_arm()'s command guard. This is the
  * bench bug: a trap physically re-armed after firing stayed stuck reporting
  * `fired` forever. */
@@ -1216,6 +1309,12 @@ int main(void)
     RUN_TEST(test_heartbeat_refuses_a_buffer_that_does_not_fit);
     RUN_TEST(test_captured_matches_the_stations_decoder_field_by_field);
     RUN_TEST(test_captured_refuses_a_buffer_that_does_not_fit);
+    RUN_TEST(test_manual_close_with_no_tag_matches_the_stations_decoder);
+    RUN_TEST(test_set_capture_decodes_the_stations_own_encoder);
+    RUN_TEST(test_set_capture_rejects_any_other_length);
+    RUN_TEST(test_close_now_decodes_the_stations_own_encoder);
+    RUN_TEST(test_heartbeat_flag_bits_match_the_station);
+    RUN_TEST(test_close_now_rejects_id_zero_and_any_other_length);
     RUN_TEST(test_reads_encodes_a_single_trusted_read);
     RUN_TEST(test_reads_encodes_multiple_reads_each_keeping_its_own_tag_and_epoch);
     RUN_TEST(test_reads_untrusted_batch_keeps_the_epoch_and_marks_trust_zero);

@@ -4,43 +4,35 @@
  * Ported from the project's own two-button bench prototype (git show
  * 331749b:src/main.c), which already had the whole cycle working on a
  * single board with two physical buttons -- one to arm, one to trigger.
- * This is that same cycle, moved onto device 2 (release) in the two-board
- * split (docs/design.md's "Split the feeder into two radio-linked
- * devices"). What changed getting here, and why:
+ * What changed getting here, and why:
  *
- *   - The trigger button is gone. Firing now comes from device 1 (reader)
- *     over the trigger link, once it sees a target tag while armed --
- *     trap_cycle_on_fire() replaces a second button_debounce_update() call.
- *   - A press while already ARMED is now a no-op, not a restart of ARMING.
+ *   - The trigger button is gone. Firing comes from the trap's own RFID
+ *     read, once it sees a target tag while armed -- trap_cycle_on_fire().
+ *   - Arming is the station's ARM command (components/local_trap's
+ *     local_trap_on_arm()), not a button at the feeder.
+ *   - A press while already ARMED is a no-op, not a restart of ARMING.
  *     The prototype's own guard (`state != TRAP_ARMING`) let a press while
  *     ARMED briefly re-enter ARMING before wall_reached() immediately
  *     snapped it back -- harmless there only because the angle was already
- *     at the wall, but a state this board reports upstream (see
- *     components/status_led and apps/reader/main.c's RELEASE_STATE
- *     mirroring) must not blip "no longer armed" for even one tick over a
- *     stray press.
+ *     at the wall, but a state this board reports upstream must not blip
+ *     "no longer armed" for even one tick.
  *   - A press while FIRED still starts ARMING again -- the prototype's own
- *     guard already allowed this (FIRED != ARMING), not something invented
- *     here. It is what makes the cycle in this task's own description
- *     actually repeat: a person removes the catch, places a fresh cord, and
- *     presses the same button.
- *   - DISARM is new. The prototype never needed it -- a bench rig with the
- *     operator standing right there has no remote command to refuse. Here,
- *     a station operator can ask the trap to stand down without a person
- *     travelling to the site; trap_cycle_on_disarm() lands the trap at
- *     TRAP_CYCLE_ANGLE_FIRED (the same physical release motion FIRE uses)
- *     but reports IDLE, never FIRED -- so nothing this board says can ever
- *     be mistaken for a capture that did not happen. See its own doc
- *     comment.
+ *     guard already allowed this (FIRED != ARMING). It is what makes the
+ *     cycle repeat: a person removes the catch, places a fresh cord, and
+ *     the trap arms again.
+ *   - DISARM is new. A station operator can ask the trap to stand down
+ *     without a person travelling to the site; trap_cycle_on_disarm() lands
+ *     the trap at TRAP_CYCLE_ANGLE_FIRED (the same physical release motion
+ *     FIRE uses) but reports IDLE, never FIRED -- so nothing this board says
+ *     can ever be mistaken for a capture that did not happen.
  *   - Everything else -- the three angles, ARM_STEP_DEG, the stepped sweep,
  *     and wall_reached() itself, including its comment -- is unchanged.
  *
  * Pure state on caller-supplied events and ticks -- no GPIO, no timer, no
- * ESP-IDF -- so it is plain C and host-tested, exactly like pending_capture
- * and button_debounce. The caller (apps/release/main.c) owns the one
- * button_debounce_update() call, the one servo_write() per state change,
- * and calling trap_cycle_tick() once every TRAP_CYCLE_TICK_MS; this file
- * only ever decides what should happen.
+ * ESP-IDF -- so it is plain C and host-tested. The caller
+ * (apps/reader/main.c) owns the one servo_write() per state change and
+ * calling trap_cycle_tick() once every TRAP_CYCLE_TICK_MS; this file only
+ * ever decides what should happen.
  */
 #ifndef TRAP_CYCLE_H
 #define TRAP_CYCLE_H
@@ -74,13 +66,13 @@
 #endif
 
 /* The angle the arm holds once armed. The prototype used 0 -- the servo's
- * own mechanical end -- and `apps/release/main.c` drives one servo_write()
+ * own mechanical end -- and the caller drives one servo_write()
  * per loop pass unconditionally, so at 0 the servo spends the whole armed
  * period pushing against a stop that will not move. That is stall current,
  * sustained, and it is the first hardware item in docs/pending.md.
  *
  * Measured on the bench 2026-09-26: on a 4xAA pack with the servo wired
- * directly to it, the release board browns out and reboots at the end of the
+ * directly to it, the board browns out and reboots at the end of the
  * arming sweep -- exactly when the arm meets the stop and the draw goes from
  * "moving" to "stalled". Reducing the *travel* does not help, because a
  * motor's peak is at start-up and is the same over 5 degrees or 70; what
@@ -104,7 +96,7 @@
  * reach is what sets the cord, and shortening it was tried on the bench and
  * did not catch. What this removes is the *holding*: a servo commanded to a
  * stop it cannot quite reach draws stall current for as long as the trap is
- * armed, which browns out a 4xAA pack and reboots the release board
+ * armed, which browns out a 4xAA pack and reboots the board
  * (measured 2026-09-26). Relaxing a couple of degrees after arriving lets the
  * servo hold a position it can actually reach.
  *
@@ -173,7 +165,7 @@ typedef enum {
     TRAP_CYCLE_FIRED,    /* released                                    */
 } trap_cycle_state_t;
 
-/* Caller-owned, no malloc: one instance per release board. */
+/* Caller-owned, no malloc: one instance per trap. */
 typedef struct {
     trap_cycle_state_t state;
     int angle; /* current commanded servo angle, degrees */
@@ -185,8 +177,8 @@ typedef struct {
  * trap_cycle_angle()); this call only decides what the state ought to be. */
 void trap_cycle_init(trap_cycle_t *tc);
 
-/* A debounced arm-button press edge arrived (see button_debounce.h -- this
- * component does not debounce on its own). Starts arming from IDLE or
+/* Arm: the station's ARM, through local_trap_on_arm() (the name is from the
+ * prototype's arm button). Starts arming from IDLE or
  * re-arms from FIRED; a no-op while ARMING (already under way, and must not
  * restart the sweep from the top) or ARMED (already holding -- see this
  * file's header comment for why this diverges from the prototype). */

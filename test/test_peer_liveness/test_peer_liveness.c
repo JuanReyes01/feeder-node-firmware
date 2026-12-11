@@ -1,13 +1,10 @@
 /* peer_liveness component tests.
  *
- * The bug this fixes, on both boards: apps/reader/main.c's `paired` was
- * only ever set, never cleared, so a reader kept firing at a MAC that had
- * stopped answering; apps/release/main.c's `paired` was set on the first
- * PING and never cleared either, so its status LED claimed "paired"
- * indefinitely -- "heard a reader once", not "in contact now". Every test
- * below is either the positive case (contact keeps a peer alive) or the
- * negative one (silence, eventually, does not) that a shared, symmetric
- * notion of "alive" needs to get right on both boards.
+ * The bug this fixes: a pairing flag that was only ever set, never cleared,
+ * so a board kept sending to a MAC that had stopped answering -- "heard it
+ * once", not "in contact now". Every test below is either the positive
+ * case (contact keeps a peer alive) or the negative one (silence,
+ * eventually, does not).
  */
 #include <unity.h>
 
@@ -161,9 +158,8 @@ static void test_repeated_contact_resets_the_clock(void)
  * "the release must be able to go back to [alive]" from this fix's own
  * task, at the unit level: peer_liveness carries no separate "declared
  * dead" flag to latch in the first place -- it is purely a time-window
- * check with no memory of having failed before -- so apps/reader/main.c's
- * and apps/release/main.c's own `paired` booleans are safe to set back to
- * true purely from whether contact has been seen recently. */
+ * check with no memory of having failed before -- so apps/reader/main.c's own
+ * `gateway_paired` is safe to set back to true purely from whether contact has been seen recently. */
 static void test_contact_after_being_declared_dead_revives_liveness(void)
 {
     peer_liveness_t pl;

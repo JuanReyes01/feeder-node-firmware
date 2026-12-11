@@ -1,13 +1,12 @@
 /* trap_cycle component tests.
  *
  * This is the arm/fire cycle ported from the project's own two-button bench
- * prototype (git show 331749b:src/main.c) onto device 2 (release), now with
- * one button instead of two: the trigger button is gone, and a FIRE arriving
- * over the trigger link takes its place. See trap_cycle.h's own header
+ * prototype (git show 331749b:src/main.c), now with no buttons: the station's
+ * ARM starts the sweep and a target tag read by the trap itself fires it. See trap_cycle.h's own header
  * comment for what was kept unchanged and what had to change, and why.
  *
  * Time and events are always parameters here, never read internally -- the
- * same discipline pending_capture and button_debounce already apply, so this
+ * same discipline every host-tested component here applies, so this
  * file needs no GPIO, no timer, no ESP-IDF to prove every edge case the task
  * named: a press while already ARMING, a press while ARMED, a FIRE arriving
  * while still ARMING, a FIRE while IDLE, DISARM in each state, and a board
@@ -71,8 +70,8 @@ static void test_invalid_geometry_is_refused_and_changes_nothing(void)
 
 /* Kill: an init() that leaves state at whatever garbage was in memory (e.g.
  * a copy-paste that forgets to assign `state`) makes this fail -- confirmed
- * live below. Mirrors pending_capture_init()'s own "starts idle even over
- * stale memory" test: a reboot mid-arm leaves nothing in RAM to trust, and
+ * live below. Same "starts idle even over stale memory" test as reads_batch
+ * and target_list: a reboot mid-arm leaves nothing in RAM to trust, and
  * init() must not accidentally read a leftover ARMED/ARMING/FIRED value as
  * if it survived. */
 static void test_init_starts_idle_at_the_rest_angle_even_over_stale_memory(void)
@@ -357,8 +356,7 @@ static void test_fire_while_arming_is_ignored_and_does_not_disturb_the_sweep(voi
 
 /* A stale or duplicate FIRE after the trap has already released must be
  * inert -- the same "safe to apply twice" discipline messages.md asks of
- * every receiver, extended here as pending_capture's own tests already
- * extend it for FIRED/FIRE_FAILED. */
+ * every receiver. */
 static void test_fire_while_fired_is_ignored(void)
 {
     trap_cycle_t tc;
@@ -460,9 +458,7 @@ static void test_disarm_while_fired_is_a_noop(void)
 }
 
 /* ---- Edge case: a board reboot mid-arm ------------------------------------
- * RAM is gone on reboot -- the same conservative choice pending_capture
- * makes (see its own header comment on "the board rebooting mid-flight"):
- * understating certainty, never overstating it. A trap that was mid-sweep,
+ * RAM is gone on reboot -- the conservative choice: understating certainty, never overstating it. A trap that was mid-sweep,
  * or even fully ARMED, when power was lost comes back reporting IDLE at
  * rest, not a state nobody can vouch for -- it needs a person to re-arm it,
  * exactly like a fresh install. */

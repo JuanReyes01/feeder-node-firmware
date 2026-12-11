@@ -1,9 +1,8 @@
 /* local_trap component tests.
  *
- * This is the single-board trap's own policy (apps/reader/main.c's
- * READER_LOCAL_SERVO build, one ESP32 owning both the RFID read and the
- * servo) -- see local_trap.h's own header comment for why each of these
- * three decisions had to be pulled out of ESP-IDF app code to be host-tested
+ * The trap's own policy (apps/reader/main.c, one ESP32 owning both the RFID
+ * read and the servo) -- see local_trap.h's own header comment for why these
+ * decisions had to be pulled out of ESP-IDF app code to be host-tested
  * at all, and for the "wrong door" mistake (station_node_state_arm(), the
  * guarded command, instead of trap_cycle_on_arm_press(), the unconditional
  * one) this file exists to make impossible at this call site.
@@ -135,35 +134,71 @@ static void test_sync_while_arming_does_not_clobber_an_already_fired_report(void
     TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
 }
 
-/* ---- local_trap_release_should_report_unreachable ------------------------
- * The task's own "at minimum" case: must not fault for a release that does
- * not exist in this configuration. */
+/* ---- local_trap_report_own_state (single-board, 2026-12-07) ------------- */
 
-static void test_release_liveness_fault_fires_for_a_real_paired_release_gone_quiet(void)
+static void test_own_state_idle_clears_a_fired_report(void)
 {
-    TEST_ASSERT_TRUE(local_trap_release_should_report_unreachable(
-        /* has_remote_release */ true, /* paired */ true, /* peer_alive */ false));
+    /* Fired, then calibrated or released for maintenance: it is released,
+     * and says so, instead of "fired" until the next arm. */
+    station_node_state_t st;
+    station_node_state_init(&st);
+    local_trap_report_own_state(TRAP_CYCLE_FIRED, &st);
+    local_trap_report_own_state(TRAP_CYCLE_IDLE, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
 }
 
-static void test_release_liveness_no_fault_while_the_release_is_still_alive(void)
+static void test_own_state_idle_clears_armed_and_fault(void)
 {
-    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(true, true, true));
+    station_node_state_t st;
+    station_node_state_init(&st);
+    local_trap_report_own_state(TRAP_CYCLE_ARMED, &st);
+    local_trap_report_own_state(TRAP_CYCLE_IDLE, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
+    station_node_state_mark_fault(&st);
+    local_trap_report_own_state(TRAP_CYCLE_IDLE, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_IDLE, st.state);
 }
 
-static void test_release_liveness_no_fault_before_ever_pairing(void)
+static void test_own_state_keeps_a_fired_report_through_the_re_arm_sweep(void)
 {
-    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(true, false, false));
+    station_node_state_t st;
+    station_node_state_init(&st);
+    local_trap_report_own_state(TRAP_CYCLE_FIRED, &st);
+    local_trap_report_own_state(TRAP_CYCLE_ARMING, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_FIRED, st.state);
+    local_trap_report_own_state(TRAP_CYCLE_ARMED, &st);
+    TEST_ASSERT_EQUAL_UINT8(STATION_STATE_ARMED, st.state);
 }
 
-/* The task's own single-board case, named directly: "do not let it fault for
- * a release that no longer exists". Kill: dropping the has_remote_release
- * gate (`return paired && !peer_alive;`) makes this fail -- confirmed live
- * below, since paired/peer_alive alone cannot tell a real, silent release
- * apart from a configuration that never had one. */
-static void test_release_liveness_never_faults_in_the_single_board_configuration(void)
+/* ---- local_trap_activity_flags (single-board, 2026-12-07) --------------- */
+
+static void test_flags_say_arming_while_sweeping_or_about_to(void)
 {
-    TEST_ASSERT_FALSE(local_trap_release_should_report_unreachable(
-        /* has_remote_release */ false, /* paired */ true, /* peer_alive */ false));
+    TEST_ASSERT_EQUAL_UINT8(STATION_HEARTBEAT_FLAG_ARMING,
+                            local_trap_activity_flags(TRAP_CYCLE_ARMING, false, false, false));
+    /* The 3 s after a calibration (or 4 s after boot) before the sweep. */
+    TEST_ASSERT_EQUAL_UINT8(STATION_HEARTBEAT_FLAG_ARMING,
+                            local_trap_activity_flags(TRAP_CYCLE_IDLE, true, false, false));
+}
+
+static void test_flags_say_calibrating_over_anything_else(void)
+{
+    TEST_ASSERT_EQUAL_UINT8(STATION_HEARTBEAT_FLAG_CALIBRATING,
+                            local_trap_activity_flags(TRAP_CYCLE_IDLE, true, true, true));
+}
+
+static void test_flags_say_maintenance_only_while_released(void)
+{
+    TEST_ASSERT_EQUAL_UINT8(STATION_HEARTBEAT_FLAG_MAINTENANCE,
+                            local_trap_activity_flags(TRAP_CYCLE_IDLE, false, false, true));
+    TEST_ASSERT_EQUAL_UINT8(0, local_trap_activity_flags(TRAP_CYCLE_ARMED, false, false, true));
+}
+
+static void test_flags_are_clear_for_an_armed_or_fired_trap(void)
+{
+    TEST_ASSERT_EQUAL_UINT8(0, local_trap_activity_flags(TRAP_CYCLE_ARMED, false, false, false));
+    TEST_ASSERT_EQUAL_UINT8(0, local_trap_activity_flags(TRAP_CYCLE_FIRED, false, false, false));
+    TEST_ASSERT_EQUAL_UINT8(0, local_trap_activity_flags(TRAP_CYCLE_IDLE, false, false, false));
 }
 
 /* NO_RECENT_COMMAND: "not because a command just arrived" -- past the settle
@@ -509,10 +544,6 @@ int main(void)
     RUN_TEST(test_sync_reaches_armed_only_once_the_cycle_is_armed);
     RUN_TEST(test_sync_reaches_fired);
     RUN_TEST(test_sync_while_arming_does_not_clobber_an_already_fired_report);
-    RUN_TEST(test_release_liveness_fault_fires_for_a_real_paired_release_gone_quiet);
-    RUN_TEST(test_release_liveness_no_fault_while_the_release_is_still_alive);
-    RUN_TEST(test_release_liveness_no_fault_before_ever_pairing);
-    RUN_TEST(test_release_liveness_never_faults_in_the_single_board_configuration);
     RUN_TEST(test_restore_with_nothing_persisted_defaults_to_idle_at_rest);
     RUN_TEST(test_restore_armed_with_a_valid_angle_restores_armed_at_that_angle);
     RUN_TEST(test_restore_armed_accepts_the_boundary_angles);
@@ -526,5 +557,12 @@ int main(void)
     RUN_TEST(test_a_release_re_arms_after_the_delay);
     RUN_TEST(test_maintenance_and_other_states_never_re_arm);
     RUN_TEST(test_the_same_tag_is_held_off_for_a_while_others_are_not);
+    RUN_TEST(test_own_state_idle_clears_a_fired_report);
+    RUN_TEST(test_own_state_idle_clears_armed_and_fault);
+    RUN_TEST(test_own_state_keeps_a_fired_report_through_the_re_arm_sweep);
+    RUN_TEST(test_flags_say_arming_while_sweeping_or_about_to);
+    RUN_TEST(test_flags_say_calibrating_over_anything_else);
+    RUN_TEST(test_flags_say_maintenance_only_while_released);
+    RUN_TEST(test_flags_are_clear_for_an_armed_or_fired_trap);
     return UNITY_END();
 }

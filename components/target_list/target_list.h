@@ -45,14 +45,15 @@
  * silently missing. (a) has no such dependency: the node's own report is
  * true regardless of whether anything it transmits is ever received. This
  * is also not a new idea for this codebase -- `docs/design.md`'s own P1 row
- * already describes "a tag in device 1's NVS target list", years before
+ * already describes "a tag in device 1's NVS target list" (device 1 being
+ * the reader, when the servo was still on a separate board), years before
  * `SET_TARGETS` existed as a protocol message; the `#define` pending.md
  * complains about was always meant to be temporary, and NVS was always the
  * plan it stood in for.
  *
  * What NVS persistence costs: this component owns no I2C, no flash, no
  * ESP-IDF -- same as every sibling in components/ (reads_batch,
- * pending_capture, peer_liveness). It only turns a committed list into a
+ * peer_liveness). It only turns a committed list into a
  * flat byte blob and back (target_list_serialize()/deserialize(), below);
  * `apps/reader/main.c` is the only place that calls `nvs_get_blob()` /
  * `nvs_set_blob()` with those bytes. Only the FULLY COMMITTED list is ever
@@ -148,23 +149,34 @@
  *     the "state that was true once, presented as true now" defect
  *     `docs/pending.md` names.
  *
- * ---- Why TARGET_LIST_MAX_TAGS is 135 ---------------------------------------
+ * ---- Why TARGET_LIST_MAX_TAGS is 832 ---------------------------------------
  *
- * Five full `SET_TARGETS` frames' worth: `5 * TARGET_LIST_FRAME_MAX_TAGS`.
- * `docs/pending.md`'s own reference point for a list this large is "the
- * 81-tag-per-trap ceiling" (`3 * 27`) that a PER-TRAP typed-in list used to
- * imply, a ceiling that document says the shared, roster-backed list
- * "dissolves" -- broadcasting to the whole network makes the practical
- * roster the same size or larger, never smaller, so this component's own
- * cap is chosen a full frame's worth ABOVE that old reference (135 > 81),
- * not below it, while staying a small, fixed, exact multiple of one frame's
- * own capacity -- so a reassembly buffer of this size never has to reason
- * about a partially-full final SLOT the way `TARGET_LIST_FRAME_MAX_TAGS`
- * itself already reasons about a partially-full final PART.
+ * Thirty-two full `SET_TARGETS` frames' worth: `32 * TARGET_LIST_FRAME_MAX_TAGS`
+ * (2026-12-07; it was five frames, 130 tags, before). The CICG marks
+ * individuals of interest by the hundreds, not by the dozen, and the old
+ * per-trap ceiling the station enforced (3 frames, 78 tags) was a pacing
+ * artefact of the LoRa design, not a property of this buffer. 32 is also
+ * exactly the width of `received_mask` below, so one plain `uint32_t` still
+ * answers "which parts are in" with no array of words to manage -- see the
+ * _Static_assert next to TARGET_LIST_MAX_PARTS.
+ *
+ * What it costs: RAM, twice (`tags` and `staging`), 832 * 7 * 2 = 11.6 KB of
+ * .bss in the one `target_list_t` apps/reader/main.c owns; and an NVS blob of
+ * up to 4 + 832 * 7 = 5,828 bytes. That blob no longer fits comfortably in
+ * the default 24 KB `nvs` partition next to everything else stored there (an
+ * update keeps the old and the new copy until the new one is committed), so
+ * apps/reader/main.c keeps it in its own `nvs_tgt` partition -- see
+ * partitions.csv at the root of this repository.
+ *
+ * The station mirrors this number in feeder-field-station's
+ * `domain/payloads.py::NODE_MAX_TARGET_PARTS` and refuses a longer list at
+ * the edit, before it is ever sent. A station that sends more parts than this
+ * gets `FAULT TARGET_LIST_TOO_LARGE` back and the trap keeps its previous
+ * list -- change both together.
  *
  * ---- Caller-owned, no malloc, no ESP-IDF -----------------------------------
  *
- * Same house shape as reads_batch.h and pending_capture.h: pure state on
+ * Same house shape as reads_batch.h: pure state on
  * caller-supplied bytes, host-tested on its own. `apps/reader/main.c` owns
  * the one `target_list_t` instance, the one `station_decode_set_targets()`
  * call that hands this component its bytes, and the one NVS read/write pair
@@ -183,8 +195,7 @@
  * #include'd from link_frame.h or station_proto.h -- this component does
  * not otherwise depend on either, and a bare width is one line, not a new
  * component dependency, the same reasoning every sibling component in this
- * codebase gives for its own copy of a wire-pinned number (see reads_batch.h,
- * pending_capture.h). */
+ * codebase gives for its own copy of a wire-pinned number (see reads_batch.h). */
 #define TARGET_LIST_WIRE_PAYLOAD_MAX 191
 
 /* 191, not messages.md's 200: through the gateway a SET_TARGETS or TARGETS
@@ -206,12 +217,18 @@
 #define TARGET_LIST_FRAME_MAX_TAGS \
     ((TARGET_LIST_WIRE_PAYLOAD_MAX - TARGET_LIST_FRAME_HEADER_BYTES) / TARGET_LIST_TAG_BYTES)
 
-/* See this file's header comment, "Why TARGET_LIST_MAX_TAGS is 135", for the
- * defence of this number. Five parts is also small enough that
- * `received_mask` below fits in a single byte with headroom (5 bits used of
- * 8) without this component needing to reach for anything wider. */
-#define TARGET_LIST_MAX_PARTS 5
-#define TARGET_LIST_MAX_TAGS  (TARGET_LIST_MAX_PARTS * TARGET_LIST_FRAME_MAX_TAGS) /* 130 */
+/* See this file's header comment, "Why TARGET_LIST_MAX_TAGS is 832", for the
+ * defence of this number. One bit of `received_mask` per part, so it can
+ * never exceed that field's width. */
+#define TARGET_LIST_MAX_PARTS 32
+#define TARGET_LIST_MAX_TAGS  (TARGET_LIST_MAX_PARTS * TARGET_LIST_FRAME_MAX_TAGS) /* 832 */
+
+_Static_assert(TARGET_LIST_MAX_PARTS <= 32,
+               "received_mask is a uint32_t: one bit per part, so at most 32 parts");
+
+/* target_list_serialize()'s largest output: version(2) + count(2) + every
+ * tag. The size of the buffer apps/reader/main.c reads and writes NVS with. */
+#define TARGET_LIST_BLOB_MAX_BYTES (4 + TARGET_LIST_MAX_TAGS * TARGET_LIST_TAG_BYTES)
 
 typedef struct {
     uint8_t tag[TARGET_LIST_TAG_BYTES];
@@ -232,7 +249,7 @@ typedef struct {
     bool     reassembly_open;
     uint16_t reassembly_version;
     uint16_t seq_total;       /* this generation's own declared total, meaningless while !reassembly_open */
-    uint8_t  received_mask;   /* bit i set: part i has been stored this generation */
+    uint32_t received_mask;   /* bit i set: part i has been stored this generation */
     uint16_t staged_count;    /* running total of tags staged so far this generation */
     target_list_entry_t staging[TARGET_LIST_MAX_TAGS];
 
@@ -363,9 +380,11 @@ uint16_t target_list_reply_frame_count(const target_list_t *tl);
  * *out_seq_total is always target_list_reply_frame_count(tl): both read
  * fresh from tl on every call, so a caller building a whole answer as a
  * sequence of calls gets a consistent series as long as nothing commits a
- * new SET_TARGETS in between (apps/reader/main.c's own dispatch is
- * synchronous per downlink, so within one GET_TARGETS answer this cannot
- * happen).
+ * new SET_TARGETS in between. apps/reader/main.c sends a long answer one
+ * frame per loop pass (up to 32 frames), so a commit CAN land in the middle
+ * of one: it restarts the answer from seq 0 in the same call that commits,
+ * and the station's own reassembly is keyed by targets_version, so the
+ * frames already sent for the old version are simply superseded.
  *
  * tags_out must point to at least TARGET_LIST_FRAME_MAX_TAGS *
  * TARGET_LIST_TAG_BYTES bytes; only *out_count * TARGET_LIST_TAG_BYTES of

@@ -69,8 +69,7 @@
  * struct (hello_announce_init()), which is also the honest answer to "what
  * happens on a second reboot before the first HELLO was ever acknowledged":
  * nothing carries over, because nothing could -- RAM is gone with the
- * reboot the same way pending_capture_t's own header comment already
- * accepts for a mid-flight fire. The NEXT boot's own boot_count (already
+ * reboot. The NEXT boot's own boot_count (already
  * durably incremented in NVS before this struct is ever touched -- see
  * hello_boot_count_next()) is what tells the station a restart happened
  * again; this struct never needs to remember the previous, unacknowledged

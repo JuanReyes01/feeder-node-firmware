@@ -2,9 +2,7 @@
  * READS (0x06) uplink frame -- not whether it should be sent (that is
  * apps/reader/main.c, over send_station_frame()) and not how it looks on
  * the wire (that is components/station_proto's station_encode_reads()).
- * This file only ever owns the buffer and the flush rule, the same split
- * pending_capture.h draws between "is this fire resolved yet" and what
- * apps/reader/main.c does once it is.
+ * This file only ever owns the buffer and the flush rule.
  *
  * Why this exists at all: docs/design.md 3.2's 2026-09-26 amendment reverses
  * this codebase's own earlier plan to collapse reads into visits on the
@@ -21,11 +19,10 @@
  * this component never touches.
  *
  * Pure state on a caller-supplied clock -- no GPIO, no radio, no ESP-IDF,
- * no malloc -- host-tested the same way as pending_capture and
- * peer_liveness. Microseconds throughout, the same unit apps/reader/main.c
- * already uses for tag_seen_us and every other timing decision on this
- * path -- see pending_capture.h's own header comment for why that, not
- * milliseconds, is the right domain here.
+ * no malloc -- host-tested the same way as peer_liveness.
+ * Microseconds throughout, the same unit apps/reader/main.c already uses
+ * for tag_seen_us and every other timing decision on this path
+ * (esp_timer_get_time()).
  *
  * ---- The flush rule, in full -----------------------------------------------
  *
@@ -43,8 +40,8 @@
  *     it back for a fresh batch.
  *
  *   - TIMER: reads_batch_poll_timeout(), polled once per main-loop pass the
- *     same way pending_capture_poll_timeout() and
- *     check_release_liveness()'s own peer_liveness_is_alive() already are,
+ *     same way check_gateway_liveness()'s own peer_liveness_is_alive()
+ *     already is,
  *     reports the batch due once READS_BATCH_WINDOW_US has elapsed since it
  *     opened -- since the FIRST read added to it, not the most recent one.
  *     This is what closes the case a count- or trust-triggered flush cannot:
@@ -89,7 +86,7 @@
  *     overlap because nothing in this firmware runs them concurrently.
  *
  *   - A reboot with a partly-filled batch: this struct lives in RAM only,
- *     same as pending_capture_t and peer_liveness_t -- reads_batch_init()
+ *     same as peer_liveness_t -- reads_batch_init()
  *     always yields an empty batch regardless of what memory held before
  *     (see this component's own init test, "even over stale memory"). The
  *     reads already inside that lost batch are NOT lost from the record:
@@ -100,8 +97,7 @@
  *     only the pending TRANSMISSION of that batch -- the station never
  *     receives those specific reads over the uplink and has no way to know
  *     they briefly existed in RAM. This is accepted, not solved, here, the
- *     same conservative choice pending_capture.h documents for its own
- *     "board rebooting mid-flight" case: understating what the station has
+ *     conservative choice: understating what the station has
  *     seen, never overstating it, and the SD card remains the honest,
  *     complete record for whoever eventually collects it.
  */
@@ -112,12 +108,10 @@
 #include <stdint.h>
 
 /* messages.md: READS carries `tag[7]`, the same width every other tag on
- * this wire uses (STATION_TAG_BYTES, RFID_TAG_BYTES, PENDING_CAPTURE_TAG_
- * BYTES, SD_RECORD_TAG_BYTES). Not #include'd from any of those components
- * -- this file does not otherwise depend on rfid_frame, station_proto,
- * pending_capture or sd_record, and a bare width is one line, not a new
- * component dependency -- the same reasoning pending_capture.h's own header
- * comment gives for its own copy of this same number. */
+ * this wire uses (STATION_TAG_BYTES, RFID_TAG_BYTES, SD_RECORD_TAG_BYTES).
+ * Not #include'd from any of those components -- this file does not
+ * otherwise depend on rfid_frame, station_proto or sd_record, and a bare
+ * width is one line, not a new component dependency. */
 #define READS_BATCH_TAG_BYTES 7
 
 /* messages.md: "Flush on 17 reads ... whichever comes first". Also the
@@ -192,16 +186,14 @@ reads_batch_add_result_t reads_batch_add(reads_batch_t *b,
                                           uint32_t epoch, bool clock_trusted, int64_t now_us);
 
 /* Polled once per loop pass, the same "ask on every pass, act on true" shape
- * as pending_capture_poll_timeout() and peer_liveness_is_alive(). Returns
+ * as peer_liveness_is_alive(). Returns
  * true once READS_BATCH_WINDOW_US has elapsed since the batch currently
  * open (count > 0) was started -- always false while count == 0, the same
  * "nothing to be due yet" guard peer_liveness_is_alive() applies to a peer
  * never contacted.
  *
- * Deliberately does NOT clear the batch itself, unlike
- * pending_capture_poll_timeout()'s self-resetting one-shot contract: that
- * component only ever needs to hand back a single tag field, which stays
- * valid regardless of its own state flip. This component's "payload" is the
+ * Deliberately does NOT clear the batch itself, unlike a self-resetting
+ * one-shot timeout: this component's "payload" is the
  * whole entries[] array plus count and clock_trusted together, and the
  * caller needs all three still intact to build a station_reads_t and call
  * station_encode_reads() -- clearing count here, before the caller has read

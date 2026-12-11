@@ -27,7 +27,7 @@ void setUp(void) {}
 void tearDown(void) {}
 
 /* ---- Starting state -------------------------------------------------------
- * Mirrors pending_capture_init()'s own test: whatever RAM held before init()
+ * Whatever RAM held before init()
  * -- including a struct that looks like a batch mid-flight, the exact shape
  * a reboot during a partly-filled batch would leave behind on real hardware
  * -- init() must always yield a clean, empty batch. A reboot losing a
@@ -264,8 +264,7 @@ static void test_an_untrusted_read_opening_a_fresh_batch_is_not_a_trust_conflict
 /* ---- Timer flush: 3 seconds since the batch opened ----------------------- */
 
 /* Kill: a poll that drops the elapsed-time check entirely (always reports
- * due) makes this true when it must be false -- confirmed live, same shape
- * as pending_capture_poll_timeout's own boundary test. */
+ * due) makes this true when it must be false -- confirmed live. */
 static void test_poll_timeout_does_not_fire_before_the_window_elapses(void)
 {
     reads_batch_t b;
@@ -287,8 +286,7 @@ static void test_poll_timeout_fires_exactly_at_the_window_boundary(void)
     reads_batch_add(&b, TAG_A, 1735000000, true, 0);
 
     TEST_ASSERT_TRUE(reads_batch_poll_timeout(&b, (int64_t)READS_BATCH_WINDOW_US));
-    /* Still readable: unlike pending_capture_poll_timeout, this does not
-     * clear the batch itself -- see reads_batch.h's own doc comment on why
+    /* Still readable: this does not clear the batch itself -- see reads_batch.h's own doc comment on why
      * the caller must harvest before calling reads_batch_clear(). */
     TEST_ASSERT_EQUAL_UINT8(1, b.count);
 }

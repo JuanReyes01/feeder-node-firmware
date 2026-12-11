@@ -1,0 +1,21 @@
+# One flash layout for every board in this repository (2 MB, as sdkconfig.*
+# sets CONFIG_ESPTOOLPY_FLASHSIZE). Selected by [esp32_base]'s
+# board_build.partitions in platformio.ini, which is what PlatformIO flashes,
+# and by CONFIG_PARTITION_TABLE_CUSTOM in every sdkconfig.*, which is what
+# ESP-IDF checks the app size against. Change both or neither.
+#
+# nvs and phy_init are exactly where ESP-IDF's default single-app table put
+# them, so flashing this layout keeps whatever the default nvs already holds
+# (the latch calibration, the trap state, Wi-Fi's keys).
+#
+# nvs_tgt (2026-12-07) holds only the trap's list of interest -- up to 832
+# tags, a 5,828-byte blob (components/target_list). It takes the 64 KB where
+# the app used to start; apps/reader/main.c's targets_storage_init() wipes it
+# on the first boot after this layout is flashed and moves the old list
+# across. The app moves up to 0x20000 and gains room: 1.875 MB instead of 1 MB.
+#
+# Name,   Type, SubType, Offset,  Size
+nvs,      data, nvs,     0x9000,  0x6000
+phy_init, data, phy,     0xf000,  0x1000
+nvs_tgt,  data, nvs,     0x10000, 0x10000
+factory,  app,  factory, 0x20000, 0x1E0000

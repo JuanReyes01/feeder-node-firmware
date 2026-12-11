@@ -1,0 +1,65 @@
+# Every v* tag: run the host tests, build the trap ([env:trap_pcb]) and the
+# gateway, and publish both on the release for the tag:
+#
+#   FirmwareTrampa-<version>.zip    (tools/empaquetar_firmware.py)
+#   FirmwareGateway-<version>.zip
+#
+# The field station looks for exactly these names in this repository's
+# releases (feeder-field-station, adapters/firmware_update.py) and installs
+# them over USB; it reads them without a token, which is why this repository
+# is public. Firmware and station are versioned apart: tools/min_station.txt
+# says which station this firmware needs.
+#
+#   git tag v0.2.0-rc12 && git push origin v0.2.0-rc12
+#
+# A tag with a hyphen (v0.2.0-rc12) makes a pre-release, which only a
+# station that is itself a pre-release offers.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      - run: pip install "platformio>=6.1,<7"
+      - name: Host tests
+        run: pio test -e native
+      - name: Build the trap and the gateway
+        env:
+          # Read by CMakeLists.txt: the version the app reports about itself.
+          FIRMWARE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: pio run -e trap_pcb -e gateway
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then version="0.0.0-dev+${GITHUB_SHA::7}"; fi
+          python3 tools/empaquetar_firmware.py --version "$version"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: firmware
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: Firmware CICG ${{ github.ref_name }}
+          files: dist/*.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

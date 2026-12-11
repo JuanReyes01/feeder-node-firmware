@@ -15,8 +15,8 @@
  * section agree there is no per-peer channel to configure independently of
  * the radio's one, whole-device setting. TRIGGER_LINK_CHANNEL below is this
  * project's explicit answer to "which channel is that, then": every board
- * that never joins a Wi-Fi access point (apps/release always; apps/reader
- * in its default USB-serial build) pins its radio here at boot, rather than
+ * (the traps and the gateway; none joins a Wi-Fi access point) pins its
+ * radio here at boot, rather than
  * leaving it to whatever the driver's own hardware default happens to be.
  *
  * A reader built with STATION_LINK_WIFI associates with a real access
@@ -30,8 +30,9 @@
  * losing that channel, and this project's own deployment note: **the
  * access point serving a Wi-Fi-linked reader must have its channel fixed to
  * TRIGGER_LINK_CHANNEL, with auto-channel-selection turned off** -- an AP
- * free to pick or change its own channel can silently strand the trigger
- * link on a release board that has no way to follow it.
+ * free to pick or change its own channel can silently strand the link on
+ * every board that has no way to follow it. (The Wi-Fi-linked reader has
+ * since been removed; see apps/gateway/main.c.)
  */
 #ifndef TRIGGER_LINK_H
 #define TRIGGER_LINK_H
@@ -92,8 +93,8 @@ typedef struct {
  * triggered it has already fired, and it never runs at all -- exactly the
  * bug this parameter exists to make impossible to reintroduce by accident.
  *
- * Pass NULL for anything that only ever needs ESP-NOW (apps/release,
- * always; the default USB-serial apps/reader build): trigger_link itself
+ * Pass NULL for anything that only ever needs ESP-NOW (the trap and the
+ * gateway): trigger_link itself
  * has no opinion on IP and stays transport-agnostic either way. A reader
  * built with STATION_LINK_WIFI passes a hook that calls
  * esp_netif_create_default_wifi_sta() here. */

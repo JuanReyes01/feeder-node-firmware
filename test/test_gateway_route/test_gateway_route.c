@@ -310,7 +310,7 @@ static void test_the_radio_hop_carries_the_frame_raw_and_only_the_usb_hop_is_cob
     /* The USB hop: the SAME bytes, cobs_encode()'d, with the wire
      * delimiter appended -- exactly what apps/gateway/main.c writes to its
      * own UART0 toward the station, and byte-identical to what
-     * env:reader14 already writes today for the same frame (this task's
+     * a trap on UART0 (no STATION_LINK_GATEWAY) writes for the same frame (this task's
      * own requirement #1). */
     uint8_t encoded[COBS_MAX_ENCODED_BLOCK_BYTES];
     size_t encoded_len = cobs_encode(raw, raw_len, encoded, sizeof(encoded));

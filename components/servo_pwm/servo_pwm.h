@@ -1,6 +1,5 @@
-/* Servo-angle-to-PWM math, shared by apps/release/main.c (device 2, the
- * two-board split's release) and apps/reader/main.c's READER_LOCAL_SERVO
- * build (one ESP32 is the whole trap) -- both drive a hobby servo through
+/* Servo-angle-to-PWM math, shared by apps/reader/main.c (the trap),
+ * apps/calibrate and apps/bench_check -- all drive a hobby servo through
  * the ESP32's LEDC peripheral off the same two conversions: an angle in
  * degrees to a pulse width in microseconds, and a pulse width to an LEDC
  * duty register value for a given PWM period and duty resolution.

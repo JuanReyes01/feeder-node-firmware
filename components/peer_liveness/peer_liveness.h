@@ -1,25 +1,16 @@
-/* Peer liveness: is the other end of the trigger link still answering, or
+/* Peer liveness: is the other end of the radio link still answering, or
  * has it simply gone quiet?
  *
- * Both apps/reader and apps/release ask this about each other, and both
- * had the same bug before this fix. apps/reader/main.c's `paired` was set
- * once, by discover_release() or a late RELEASE_STATE reply, and never
- * cleared again -- a reader kept firing FIRE at a MAC that had stopped
- * answering, forever. apps/release/main.c's `paired` was set on the first
- * PING and never cleared either, so its own status LED reported "paired"
- * indefinitely, which its own doc comment already admitted meant "heard a
- * reader once", not "in contact now". One component, one contract, asked
- * from both directions, so "alive" cannot mean something different on each
- * board -- messages.md: "The reader pings its release on a heartbeat. A
- * release that stops answering makes the trap report Fault upstream"; and
- * docs/design.md 3.6: "a silent release makes the trap report Fault rather
- * than pretend it can still catch something."
+ * apps/reader/main.c asks this about its way to the station: the gateway,
+ * or the trap relaying for it (gateway_liveness). A pairing flag that was
+ * set once and never cleared again is the bug this replaces -- it kept a
+ * trap sending into the void after its peer stopped answering. "Alive"
+ * means "heard from within the keepalive window", every time it is asked.
  *
  * Pure state on a caller-supplied clock -- no GPIO, no radio, no ESP-IDF --
- * host-tested the same way as button_debounce and status_led. Microseconds
- * throughout, matching pending_capture and the rest of apps/reader/main.c's
- * own trigger-link timing domain -- see pending_capture.h's header comment
- * for why that, rather than milliseconds, is the right unit here.
+ * host-tested the same way as status_led. Microseconds throughout,
+ * matching esp_timer_get_time() and the rest of apps/reader/main.c's own
+ * link timing.
  */
 #ifndef PEER_LIVENESS_H
 #define PEER_LIVENESS_H
@@ -79,9 +70,8 @@ typedef struct {
 void peer_liveness_init(peer_liveness_t *pl);
 
 /* Call whenever any frame arrives from the peer being tracked -- not only
- * a reply to a keepalive ping. Any received frame (a PING, a FIRE, a
- * FIRED, a RELEASE_STATE reply) is equally proof of the same fact: the
- * peer is here, now. Safe, and expected, to call again and again -- that
+ * a reply to a keepalive. Any received frame is equally proof of the same
+ * fact: the peer is here, now. Safe, and expected, to call again and again -- that
  * is what a keepalive is for; each call pushes the liveness deadline back
  * out from whenever it is called. */
 void peer_liveness_mark_contact(peer_liveness_t *pl, int64_t now_us);

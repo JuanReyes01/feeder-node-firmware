@@ -1,47 +1,33 @@
-/* The single-board trap's own policy: apps/reader/main.c's READER_LOCAL_SERVO
- * build owns components/trap_cycle directly (the servo is this board's own
- * GPIO26 now, not a message to a separate release board) -- see
- * apps/reader/main.c's own header comment for the full architecture change.
- * This component holds the three decisions that used to live implicitly in
- * the two-board split, pulled out and host-tested the same reason
- * station_proto.h's station_should_attempt_fire() already was: "this exact
- * decision is host-tested, including against the station link this file now
- * also carries", where "this file" there meant apps/reader/main.c, ESP-IDF
+/* The trap's own policy: apps/reader/main.c owns components/trap_cycle
+ * directly (the servo is this board's own pin) -- see that file's header
+ * comment. This component holds the decisions around that cycle, pulled out
+ * and host-tested for the same reason station_proto.h's
+ * station_should_attempt_fire() already was: apps/reader/main.c is ESP-IDF
  * app code that cannot run on the host.
  *
  * local_trap_on_arm() / local_trap_on_disarm() -- the ARM/DISARM downlink's
- * call site, in this configuration. Deliberately thin wrappers around
- * trap_cycle's own on_arm_press()/on_disarm(): the entire point of naming
- * them is that apps/reader/main.c's dispatch_station_frame() calls THESE,
- * never station_node_state_arm()/disarm() directly, so the "wrong door"
- * mistake this codebase has already made once (see
- * station_node_state_mark_armed()'s own doc comment in station_proto.h,
- * "the bug this function used to have") cannot recur at this call site: a
- * caller reaching for the guarded command would find no station_node_state_t
- * parameter here to reach for. station_node_state_arm()'s FIRED/FAULT guard
- * exists for a remote command with nobody at the trap to have checked it --
- * true of the two-board split's ARM downlink, no longer true here, since ARM
- * now IS the physical action a person's button press used to be.
+ * call site. Deliberately thin wrappers around trap_cycle's own
+ * on_arm_press()/on_disarm(): the entire point of naming them is that
+ * apps/reader/main.c's dispatch_station_frame() calls THESE, never
+ * station_node_state_arm()/disarm() directly, so the "wrong door" mistake
+ * this codebase has already made once (see station_node_state_mark_armed()'s
+ * own doc comment in station_proto.h, "the bug this function used to have")
+ * cannot recur at this call site: a caller reaching for the guarded command
+ * would find no station_node_state_t parameter here to reach for.
+ * station_node_state_arm()'s FIRED/FAULT guard exists for a remote command
+ * with nobody at the trap to have checked it; here ARM IS the physical
+ * action a person's button press used to be.
  *
  * local_trap_sync_node_state() -- mirrors this board's own trap_cycle state
- * into its station-facing node_state, every tick, the same mapping
- * apps/reader/main.c's apply_release_state() already used for a REPORT
- * arriving over the wire from a separate release board. Reused verbatim
- * here against the LOCAL cycle instead: the mapping (mark_armed() only from
+ * into its station-facing node_state, every tick: mark_armed() only from
  * ARMED, mark_fired() from FIRED, the guarded disarm() from IDLE/ARMING so a
  * sweep in progress cannot be reported as ARMED, and cannot clobber a FIRED
- * or FAULT this node already latched) does not change depending on where
- * the state came from -- only whether it arrived over ESP-NOW or was read
- * straight out of RAM.
+ * or FAULT this node already latched.
  *
- * local_trap_release_should_report_unreachable() -- the pure form of
- * apps/reader/main.c's check_release_liveness() guard. That function needs
- * UART, RFID and a timer to run and cannot be tested on the host; this is
- * the exact boolean it collapses to, with has_remote_release standing in
- * for the #ifdef READER_LOCAL_SERVO that decides which build even calls it.
- * A trap that works while reporting a fault is as wrong as one that fails
- * while reporting health -- this is the one place that invariant is
- * host-tested rather than merely inspected.
+ * (Until December 2026 the trap could also be two boards, this reader and a
+ * release board; local_trap_release_should_report_unreachable() kept the
+ * single-board build from faulting for a release it never had. Gone with
+ * the release board.)
  */
 #ifndef LOCAL_TRAP_H
 #define LOCAL_TRAP_H
@@ -67,8 +53,7 @@ void local_trap_on_arm(trap_cycle_t *cycle);
 
 /* DISARM downlink, in this configuration: releases without recording a
  * capture, same physical motion FIRE uses -- see trap_cycle_on_disarm()'s
- * own doc comment. Returns the result so the caller can log it, the same
- * way apps/release/main.c already does for its own button-driven disarm. */
+ * own doc comment. Returns the result so the caller can log it. */
 trap_cycle_disarm_result_t local_trap_on_disarm(trap_cycle_t *cycle);
 
 /* Mirrors cycle_state into node_state -- call once per tick (or once per
@@ -76,12 +61,23 @@ trap_cycle_disarm_result_t local_trap_on_disarm(trap_cycle_t *cycle);
  * branch here is idempotent). */
 void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state);
 
-/* Whether check_release_liveness() (apps/reader/main.c) should ever raise
- * STATION_FAULT_RELEASE_UNREACHABLE: only when this configuration genuinely
- * has a remote release board (has_remote_release) that was paired (paired)
- * and has since gone quiet (!peer_alive). has_remote_release short-circuits
- * the other two in the single-board build, where there is no peer to lose in
- * the first place -- see this file's own header comment. */
+/* The trap's own mirror (2026-12-07). Same as
+ * local_trap_sync_node_state() but for IDLE: this board's cycle is IDLE only
+ * because it released on purpose (DISARM, calibration) or booted, so IDLE is reported as IDLE even over
+ * a FIRED it reported before. A trap that fired and was then calibrated or
+ * released for maintenance kept reporting "fired" until it armed again.
+ * ARMING still keeps a FIRED standing through the sweep, as before;
+ * STATION_HEARTBEAT_FLAG_ARMING says it is arming. */
+void local_trap_report_own_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state);
+
+/* HEARTBEAT flags bits 1-3 (station_proto.h, STATION_HEARTBEAT_FLAG_ARMING,
+ * _CALIBRATING, _MAINTENANCE) for this board. self_arm_scheduled: it will
+ * start the sweep on its own shortly (after boot or after a calibration),
+ * which is arming as far as anyone watching is concerned. maintenance only
+ * counts while the cycle is IDLE: an ARM clears it, and so does a calibration
+ * save. */
+uint8_t local_trap_activity_flags(trap_cycle_state_t cycle_state, bool self_arm_scheduled,
+                                  bool calibrating, bool maintenance);
 
 /* local_trap_arm_expiry_verdict() and local_trap_arm_verdict_t used to live
  * here: ARM.expires_epoch judged against this node's own clock, refusing a
@@ -98,13 +94,8 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
  * have sent, and reusing 8 or 9 for something else would let an old FAULT in
  * a log be misread as new. See their own comments in station_proto.h. */
 
-/* Which LED mode a single-board trap should show.
- *
- * The two-board design splits this deliberately: the reader's LED reports the
- * link and the release's reports the trap, and an operator reads both at once
- * as one composite answer (apps/reader/main.c's own comment on
- * update_status_led()). A single-board trap has one LED for both facts, so it
- * has to compose them itself.
+/* Which LED mode the trap should show: one LED for two facts, the trap's
+ * own state and whether its link to the station is up.
  *
  * The rule: while the trap is doing something -- ARMING, ARMED, FIRED -- that
  * state wins, because it is what matters to whoever is standing at the trap,
@@ -113,10 +104,8 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
  * an idle trap nobody can hear is the failure that otherwise looks identical
  * to an idle trap working perfectly.
  *
- * Fixed on the bench 2026-09-27: the reader's LED read `paired`, the *release*
- * pairing flag, which `discover_release()` being compiled out of this build
- * means can never become true. It blinked "unpaired" forever, on a trap that
- * was working. */
+ * Fixed on the bench 2026-09-27: the LED read a pairing flag this build
+ * never set, and blinked "unpaired" forever on a trap that was working. */
 status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_paired);
 
 /* How long the servo keeps being driven after it last had somewhere to go.
@@ -183,9 +172,6 @@ status_led_mode_t local_trap_led_mode(trap_cycle_state_t state, bool uplink_pair
 bool local_trap_servo_should_be_driven(trap_cycle_state_t state,
                                        uint32_t ms_since_angle_change,
                                        uint32_t ms_since_command);
-
-bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
-                                                    bool peer_alive);
 
 /* Reboots are frequent on this bench (the operator disconnects the cell
  * between tests), and local_cycle is RAM-only -- trap_cycle_init() always

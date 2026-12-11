@@ -94,7 +94,8 @@ target_list_part_result_t target_list_apply_part(target_list_t *tl, uint16_t tar
         return TARGET_LIST_PART_DUPLICATE;
     }
 
-    if (tl->received_mask & (1u << seq)) {
+    const uint32_t bit = (uint32_t)1u << seq; /* seq < seq_total <= TARGET_LIST_MAX_PARTS <= 32 */
+    if (tl->received_mask & bit) {
         return TARGET_LIST_PART_DUPLICATE;
     }
 
@@ -119,10 +120,13 @@ target_list_part_result_t target_list_apply_part(target_list_t *tl, uint16_t tar
         memcpy(tl->staging[offset + i].tag, tags + (size_t)i * TARGET_LIST_TAG_BYTES,
                TARGET_LIST_TAG_BYTES);
     }
-    tl->received_mask = (uint8_t)(tl->received_mask | (1u << seq));
+    tl->received_mask |= bit;
     tl->staged_count = (uint16_t)(tl->staged_count + count);
 
-    uint8_t all_mask = (uint8_t)((1u << seq_total) - 1u);
+    /* Shifting a 32-bit 1 by 32 is undefined, and seq_total == 32 is legal
+     * (TARGET_LIST_MAX_PARTS), so the full mask is spelled out for it. */
+    const uint32_t all_mask =
+        (seq_total >= 32u) ? UINT32_MAX : (((uint32_t)1u << seq_total) - 1u);
     if ((tl->received_mask & all_mask) != all_mask) {
         return TARGET_LIST_PART_ACCEPTED;
     }

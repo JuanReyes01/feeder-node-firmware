@@ -1,9 +1,8 @@
 /* servo_pwm component tests.
  *
- * The angle-to-PWM math both apps/release/main.c (device 2, the two-board
- * split) and apps/reader/main.c (READER_LOCAL_SERVO, the single-board trap)
- * need to drive a hobby servo through the ESP32's LEDC peripheral -- until
- * this component existed, the two apps each carried their own copy, proven
+ * The angle-to-PWM math apps/reader/main.c (the trap), apps/calibrate and
+ * apps/bench_check need to drive a hobby servo through the ESP32's LEDC
+ * peripheral -- until this component existed, each app carried its own copy, proven
  * only by watching an arm move on the bench. Pulled out so a formula
  * mistake (e.g. clamping to the wrong bound, or losing a bit of resolution
  * in the duty calculation) is caught here, on the host, instead of on the
@@ -21,7 +20,7 @@ void tearDown(void) {}
 
 /* ---- servo_pwm_angle_to_pulse_us --------------------------------------- */
 
-/* apps/release/main.c's own SERVO_MIN_US/SERVO_MAX_US, reused here rather
+/* apps/reader/main.c's own SERVO_MIN_US/SERVO_MAX_US, reused here rather
  * than invented -- these are the widths of every real call site. */
 #define MIN_US 500u
 #define MAX_US 2400u
@@ -66,7 +65,7 @@ static void test_angle_below_zero_clamps_to_the_minimum(void)
 
 /* ---- servo_pwm_pulse_us_to_duty ----------------------------------------- */
 
-/* apps/release/main.c's own SERVO_FREQ_HZ (50 Hz) and LEDC_DUTY_RES
+/* apps/reader/main.c's own SERVO_FREQ_HZ (50 Hz) and LEDC_DUTY_RES
  * (LEDC_TIMER_14_BIT = 14 bits) -- the real widths this function is always
  * called with. */
 #define PERIOD_US 20000u

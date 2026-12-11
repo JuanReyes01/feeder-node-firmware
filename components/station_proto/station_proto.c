@@ -63,6 +63,8 @@ size_t station_encode_heartbeat(const station_heartbeat_t *hb, uint8_t *out, siz
     p = put_u16le(p, hb->targets_version);
     p = put_u16le(p, hb->reads_today);
     p = put_u32le(p, hb->last_read_epoch);
+    *p++ = hb->flags;
+    p = put_u16le(p, hb->pause_at_utc_min);
 
     return (size_t)(p - out);
 }
@@ -79,6 +81,7 @@ size_t station_encode_captured(const station_captured_t *cap, uint8_t *out, size
     }
     p = put_u32le(p, cap->epoch);
     *p++ = cap->state_after;
+    *p++ = cap->cause;
 
     return (size_t)(p - out);
 }
@@ -133,6 +136,29 @@ bool station_decode_arm(const uint8_t *payload, size_t len, station_arm_t *out)
         return false;
     }
     out->expires_epoch = get_u32le(payload);
+    return true;
+}
+
+bool station_decode_set_capture(const uint8_t *payload, size_t len, station_set_capture_t *out)
+{
+    if (len != STATION_SET_CAPTURE_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    out->capture = payload[0];
+    out->pause_at_utc_min = get_u16le(&payload[1]);
+    return true;
+}
+
+bool station_decode_close_now(const uint8_t *payload, size_t len, station_close_now_t *out)
+{
+    if (len != STATION_CLOSE_NOW_PAYLOAD_BYTES || payload == NULL || out == NULL) {
+        return false;
+    }
+    const uint16_t close_id = get_u16le(payload);
+    if (close_id == 0) {
+        return false;
+    }
+    out->close_id = close_id;
     return true;
 }
 

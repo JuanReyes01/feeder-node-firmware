@@ -225,14 +225,11 @@ static void test_arming_toggles_ten_times_a_second(void)
     TEST_ASSERT_EQUAL_INT(10, transitions_in_one_second(STATUS_LED_ARMING));
 }
 
-/* ---- FIRED: two quick pulses, then a pause (release only) -----------------
+/* ---- FIRED: two quick pulses, then a pause --------------------------------
  * Period 1000 ms, on for the first 100 ms, off for 100 ms, on for another
  * 100 ms, then off for the remaining 700 ms -- a double "blip" a person
- * reads as "something needs attention". This mode now belongs to the
- * release board alone: the reader's own LED no longer mirrors the trap
- * cycle at all (it shows link health only -- see STATUS_LED_CONNECTED), so
- * FIRED is requested by exactly one call site, apps/release/main.c's own
- * update_status_led(). */
+ * reads as "something needs attention". Requested by
+ * components/local_trap's local_trap_led_mode() while the trap is FIRED. */
 
 static void test_fired_pulses_twice_at_the_start_of_its_period(void)
 {

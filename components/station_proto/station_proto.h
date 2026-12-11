@@ -66,6 +66,14 @@
 /* Added 2026-12-05: latch calibration from the station, answered with
  * CALIBRATION (0x08). See the CALIBRATE section below. */
 #define STATION_MSG_CALIBRATE 0x89
+/* Added 2026-12-07: capture mode (fire on the list, or stay armed without
+ * firing) and its automatic daily pause, answered by the next HEARTBEAT. See
+ * the SET_CAPTURE section below. */
+#define STATION_MSG_SET_CAPTURE 0x8A
+/* Added 2026-12-07: the operator closes the trap from the app, answered by
+ * CAPTURED with cause MANUAL or by FAULT CLOSE_NOT_ARMED. See the CLOSE_NOW
+ * section below. */
+#define STATION_MSG_CLOSE_NOW   0x8B
 
 /* messages.md lists 0x7F ACK under BOTH the uplink and downlink catalogues,
  * identical payload shape either way: a node ACKs a downlink command it was
@@ -100,20 +108,19 @@
 #define STATION_CLOCK_UNSET 0
 #define STATION_CLOCK_RTC   1
 
-#define STATION_HEARTBEAT_PAYLOAD_BYTES 16
-#define STATION_CAPTURED_PAYLOAD_BYTES  12
+/* 19 since 2026-12-07 (flags and pause_at_utc_min appended); a station
+ * still accepts the old 16. CAPTURED is 13 since the same date (cause
+ * appended); the station still accepts the old 12. */
+#define STATION_HEARTBEAT_PAYLOAD_BYTES 19
+#define STATION_CAPTURED_PAYLOAD_BYTES  13
 #define STATION_ARM_PAYLOAD_BYTES       4
 #define STATION_HELLO_PAYLOAD_BYTES     8
 #define STATION_ACK_PAYLOAD_BYTES       3
 
-/* messages.md: "app (1, 0 reader / 1 trap)". Only apps/reader/main.c ever
- * sends HELLO -- apps/release/main.c (device 2) has no station link at all,
- * only the trigger link to its paired reader -- so this distinguishes that
- * one build's two configurations: a plain device-1 reader paired with a
- * separate release board (STATION_APP_READER), against the
- * READER_LOCAL_SERVO build where this same board owns the whole trap
- * mechanism directly (STATION_APP_TRAP, see platformio.ini's own [env:trap]
- * comment for that architecture). */
+/* messages.md: "app (1, 0 reader / 1 trap)". Only apps/reader/main.c sends
+ * HELLO, and it always owns the whole trap mechanism (STATION_APP_TRAP).
+ * STATION_APP_READER was a reader paired with a separate release board,
+ * retired with that board in December 2026; the value stays reserved. */
 #define STATION_APP_READER 0
 #define STATION_APP_TRAP   1
 
@@ -134,6 +141,8 @@
 #define STATION_FAULT_SERVO_STALLED           1
 #define STATION_FAULT_SD_FAILURE              2
 #define STATION_FAULT_CLOCK_UNSET             3
+/* 4 was "the release board stopped answering", retired with that board in
+ * December 2026: never sent now, kept so an old log still reads right. */
 #define STATION_FAULT_RELEASE_UNREACHABLE     4
 /* A sixth cause, added alongside this file's own ARM/DISARM rework: ARM can
  * no longer arm anything remotely (a person has to place the cord and press
@@ -232,6 +241,12 @@
  * reset and arm forever, reading nothing. Almost always the servo's supply. */
 #define STATION_FAULT_ARM_INTERRUPTED         10
 
+/* A CLOSE_NOW the trap could not obey (2026-12-07): it was not ARMED --
+ * released, still sweeping to armed, in calibration or not calibrated.
+ * Nothing moved; detail says which. The station treats this as a refusal and
+ * stops resending that close. */
+#define STATION_FAULT_CLOSE_NOT_ARMED         11
+
 /* ---- Uplink: HELLO (0x01) -------------------------------------------------
  * Field order and widths, messages.md: fw_version[3], app(1),
  * targets_version(2), boot_count(2) = 8 bytes, little endian -- pinned
@@ -262,7 +277,22 @@ size_t station_encode_hello(const station_hello_t *hello, uint8_t *out, size_t o
 /* ---- Uplink: HEARTBEAT (0x02) -------------------------------------------
  * Field order and widths, messages.md: state(1), battery_mv(2),
  * clock_epoch(4), clock_source(1), targets_version(2), reads_today(2),
- * last_read_epoch(4) = 16 bytes, little endian. */
+ * last_read_epoch(4), flags(1), pause_at_utc_min(2) = 19 bytes, little
+ * endian. flags and pause_at_utc_min were appended 2026-12-07: flags bit 0
+ * is "capturing" (fires on its list), pause_at_utc_min the UTC minute of the
+ * day the trap pauses itself at, STATION_PAUSE_AT_NONE for never. */
+#define STATION_HEARTBEAT_FLAG_CAPTURING 0x01
+/* What the trap is doing that `state` (idle/armed/fired/fault) cannot say,
+ * same 2026-12-07 byte. The station showed "idle, press Arm" for up to ~12 s
+ * while a trap was already arming itself after a calibration (3 s wait,
+ * 1 deg / 50 ms sweep, then up to a 5 s heartbeat period): these say so.
+ *   ARMING      sweeping to armed, or about to start on its own
+ *   CALIBRATING in calibration from the station: released, will not arm
+ *   MAINTENANCE released by DISARM: will not arm until an ARM arrives */
+#define STATION_HEARTBEAT_FLAG_ARMING      0x02
+#define STATION_HEARTBEAT_FLAG_CALIBRATING 0x04
+#define STATION_HEARTBEAT_FLAG_MAINTENANCE 0x08
+
 typedef struct {
     uint8_t  state;             /* STATION_STATE_* */
     uint16_t battery_mv;        /* 0: no sensing hardware yet ("sin dato") */
@@ -271,6 +301,8 @@ typedef struct {
     uint16_t targets_version;   /* 0: SET_TARGETS is a later slice */
     uint16_t reads_today;
     uint32_t last_read_epoch;
+    uint8_t  flags;             /* STATION_HEARTBEAT_FLAG_* */
+    uint16_t pause_at_utc_min;  /* 0-1439, or STATION_PAUSE_AT_NONE */
 } station_heartbeat_t;
 
 /* Encodes a HEARTBEAT payload into out (which must hold at least
@@ -282,8 +314,10 @@ typedef struct {
 size_t station_encode_heartbeat(const station_heartbeat_t *hb, uint8_t *out, size_t out_cap);
 
 /* ---- Uplink: CAPTURED (0x04) ---------------------------------------------
- * Field order and widths, messages.md: tag[7], epoch(4), state_after(1) =
- * 12 bytes, little endian.
+ * Field order and widths, messages.md: tag[7], epoch(4), state_after(1),
+ * cause(1) = 13 bytes, little endian. cause was appended 2026-12-07: why
+ * the trap released (its list, or the operator's CLOSE_NOW). A manual close
+ * with no tag read in the last few seconds sends an all-zero tag.
  *
  * state_after is not assumed to be FIRED by the receiver -- the station
  * reads whatever this field says (payloads.py's decode_captured takes it at
@@ -291,10 +325,14 @@ size_t station_encode_heartbeat(const station_heartbeat_t *hb, uint8_t *out, siz
  * passing the state the trap is genuinely in after the capture, which in
  * this slice is always STATION_STATE_FIRED: the fire path that sends
  * CAPTURED only runs once the servo command has actually been issued. */
+#define STATION_CAUSE_TARGET_LIST 0
+#define STATION_CAUSE_MANUAL      1
+
 typedef struct {
     uint8_t  tag[STATION_TAG_BYTES];
     uint32_t epoch;
     uint8_t  state_after; /* STATION_STATE_* */
+    uint8_t  cause;       /* STATION_CAUSE_* */
 } station_captured_t;
 
 size_t station_encode_captured(const station_captured_t *cap, uint8_t *out, size_t out_cap);
@@ -529,6 +567,47 @@ typedef struct {
  * station_decode_arm() applies to its own four-byte payload. */
 bool station_decode_time_sync(const uint8_t *payload, size_t len, station_time_sync_t *out);
 
+/* ---- Downlink: SET_CAPTURE (0x8A) -----------------------------------------
+ * Added 2026-12-07 (messages.md): capture (1), pause_at_utc_min (2), little
+ * endian. capture is STATION_CAPTURE_PAUSE (stay armed, never fire on the
+ * list), STATION_CAPTURE_ON (fire on the list) or STATION_CAPTURE_KEEP
+ * (change only the schedule). pause_at_utc_min is the UTC minute of the day
+ * at which the trap pauses itself, once a day, or STATION_PAUSE_AT_NONE.
+ * Nothing answers it but the next HEARTBEAT, which the trap sends at once.
+ *
+ * Only the length is checked here: whether the values mean anything is
+ * components/capture_mode's call (capture_mode_apply()), host-tested on its
+ * own, the same split SET_TARGETS keeps with components/target_list. */
+#define STATION_SET_CAPTURE_PAYLOAD_BYTES 3
+
+#define STATION_CAPTURE_PAUSE 0
+#define STATION_CAPTURE_ON    1
+#define STATION_CAPTURE_KEEP  0xFF
+#define STATION_PAUSE_AT_NONE 0xFFFF
+
+typedef struct {
+    uint8_t  capture;          /* STATION_CAPTURE_* */
+    uint16_t pause_at_utc_min; /* 0-1439, or STATION_PAUSE_AT_NONE */
+} station_set_capture_t;
+
+bool station_decode_set_capture(const uint8_t *payload, size_t len, station_set_capture_t *out);
+
+/* ---- Downlink: CLOSE_NOW (0x8B) -------------------------------------------
+ * Added 2026-12-07 (messages.md): close_id (2), little endian, never 0. The
+ * trap releases once per close_id and answers with CAPTURED, cause MANUAL,
+ * carrying the tag read in the last few seconds (all zeros if none); a
+ * resend of the same close_id only repeats that CAPTURED. Refused with
+ * FAULT STATION_FAULT_CLOSE_NOT_ARMED when the trap is not armed. */
+#define STATION_CLOSE_NOW_PAYLOAD_BYTES 2
+
+typedef struct {
+    uint16_t close_id;
+} station_close_now_t;
+
+/* Returns false for anything that is not exactly
+ * STATION_CLOSE_NOW_PAYLOAD_BYTES long, and for close_id 0. */
+bool station_decode_close_now(const uint8_t *payload, size_t len, station_close_now_t *out);
+
 /* ---- Downlink: CALIBRATE (0x89) / uplink: CALIBRATION (0x08) -------------
  * Added 2026-12-05 (messages.md): the station calibrates a trap's latch over
  * the radio, the same jog-and-save [env:calibrate] does over USB, which stays
@@ -682,16 +761,15 @@ void station_node_state_arm(station_node_state_t *st);
 void station_node_state_disarm(station_node_state_t *st);
 void station_node_state_mark_fired(station_node_state_t *st);
 
-/* A physically confirmed ARMED report from the release board -- the trap's
- * own mechanism reached its mechanical stop, which only happens because a
- * person placed the cord and pressed the arm button (trap_cycle_on_arm_press,
- * components/trap_cycle). This is a *report*, not a command, the same
+/* A physically confirmed ARMED report from the trap's own cycle -- the
+ * mechanism reached its mechanical stop (components/trap_cycle, mirrored by
+ * components/local_trap). This is a *report*, not a command, the same
  * distinction station_node_state_mark_fired() and station_node_state_mark_fault()
  * already draw: a live update about what the trap physically is, not a
  * request asking it to become something. The station side already settled
  * which one a live update gets: Registry.heartbeat() (feeder-field-station)
  * sets `trap.state = state` unconditionally, commented "a live report is
- * always the newest one" -- the release board is the authority on
+ * always the newest one" -- the trap cycle is the authority on
  * armed/fired for exactly the same reason the node is the authority for the
  * station: neither is guessing, both are relaying what just happened.
  *
@@ -700,21 +778,18 @@ void station_node_state_mark_fired(station_node_state_t *st);
  * remote command with nobody at the trap to have checked it, and must keep
  * refusing to blindly re-arm a trap that may be holding an animal or sitting
  * on an unexamined fault. This function is a second door for a different
- * caller -- apps/reader/main.c's apply_release_state(), mirroring what the
- * release just said about itself, where the person the first door's guard
- * exists to require was the one standing there pressing the button -- not a
- * wider version of the first door. Transitions unconditionally from any
+ * caller -- local_trap_sync_node_state(), mirroring what the trap's own
+ * cycle just did -- not a wider version of the first door. Transitions unconditionally from any
  * state, including FIRED and FAULT: this is the fix for the bench bug where
  * a physically re-armed trap stayed stuck reporting `fired` forever, because
  * the mirror used to call station_node_state_arm() and ran straight into its
  * command guard. ARM/DISARM downlink handling must keep calling
  * station_node_state_arm()/station_node_state_disarm(), unchanged -- only
- * the release's own RELEASE_STATE report calls this one. */
+ * the cycle mirror calls this one. */
 void station_node_state_mark_armed(station_node_state_t *st);
 
-/* A capture attempt that cannot say whether it worked -- FIRE sent but no
- * LINK_MSG_FIRED confirmed it within components/pending_capture's timeout,
- * or the release answered with LINK_MSG_FIRE_FAILED outright. From any
+/* A fault the node is reporting about itself (a stalled servo, an SD card
+ * that failed, ...). From any
  * state, the same as mark_fired(): a fault is a fact the node is reporting
  * about itself, not a transition that needs to check where it came from
  * (docs/design.md section 3.6 shows FAULT reachable from both IDLE and
@@ -753,10 +828,8 @@ bool station_should_attempt_fire(const station_node_state_t *st, bool target_mat
  * downlink catalogue has nothing named "clear fault".
  *
  * apps/reader/main.c used to wire this to a physical button on GPIO33, but
- * nothing was ever actually connected to that pin on the reader board --
- * the trap cycle's own re-arm control lives entirely on the release board
- * (components/trap_cycle), and the reader only mirrors what it reports
- * (apply_release_state()). That dead wiring was removed to free GPIO33 for
+ * nothing was ever actually connected to that pin on the reader board. That
+ * dead wiring was removed to free GPIO33 for
  * the Adalogger FeatherWing's SD card, so this function currently has no
  * caller in this firmware; it stays as a station_proto API, host-tested on
  * its own (test/test_station_proto), for whenever a real reset input

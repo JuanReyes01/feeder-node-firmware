@@ -19,7 +19,7 @@ void setUp(void) {}
 void tearDown(void) {}
 
 /* ---- Starting state --------------------------------------------------------
- * Mirrors reads_batch_init()'s and pending_capture_init()'s own test: init()
+ * Mirrors reads_batch_init()'s own test: init()
  * must always yield "no list ever committed" (version == 0), regardless of
  * what memory held before -- a reboot leaves stale bytes in RAM behind it,
  * and init() pretending a stale version was real would be exactly the
@@ -337,6 +337,111 @@ static void test_a_list_too_long_to_hold_fails_loudly_without_touching_the_old_l
     TEST_ASSERT_EQUAL_UINT16(1, target_list_version(&tl));
     TEST_ASSERT_EQUAL_UINT16(1, target_list_count(&tl));
     TEST_ASSERT_TRUE(target_list_contains(&tl, TAG_A));
+}
+
+/* ---- The largest list this node holds (2026-12-07: 32 parts, 832 tags) ----
+ * Every tag unique, so a part stored twice or not at all changes the count. */
+static void build_unique_part(uint8_t *out, uint8_t seq, uint8_t count)
+{
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t *tag = out + (size_t)i * TARGET_LIST_TAG_BYTES;
+        memset(tag, 0x5A, TARGET_LIST_TAG_BYTES);
+        tag[0] = seq;
+        tag[1] = i;
+    }
+}
+
+/* Kill: received_mask left at uint8_t (parts 8..31 shift out of the byte and
+ * the list never completes), or the all-parts mask computed as
+ * (1u << seq_total) - 1 with seq_total == 32 (undefined; on x86 it reads as
+ * 0, so the list "completes" after part 0). */
+static void test_a_full_32_part_list_completes_only_on_its_last_part(void)
+{
+    static target_list_t tl; /* 11.6 KB: off the test's stack */
+    target_list_init(&tl);
+    uint8_t part[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+
+    for (uint8_t seq = 0; seq < TARGET_LIST_MAX_PARTS; seq++) {
+        build_unique_part(part, seq, TARGET_LIST_FRAME_MAX_TAGS);
+        target_list_part_result_t r = target_list_apply_part(
+            &tl, 9, seq, TARGET_LIST_MAX_PARTS, TARGET_LIST_FRAME_MAX_TAGS, part);
+        if (seq + 1 < TARGET_LIST_MAX_PARTS) {
+            TEST_ASSERT_EQUAL(TARGET_LIST_PART_ACCEPTED, r);
+            TEST_ASSERT_EQUAL_UINT16(0, target_list_version(&tl));
+        } else {
+            TEST_ASSERT_EQUAL(TARGET_LIST_PART_COMPLETED, r);
+        }
+    }
+
+    TEST_ASSERT_EQUAL_UINT16(9, target_list_version(&tl));
+    TEST_ASSERT_EQUAL_UINT16(TARGET_LIST_MAX_TAGS, target_list_count(&tl));
+    TEST_ASSERT_EQUAL_UINT16(832, target_list_count(&tl));
+
+    build_unique_part(part, 31, TARGET_LIST_FRAME_MAX_TAGS);
+    TEST_ASSERT_TRUE(target_list_contains(&tl, part + 25 * TARGET_LIST_TAG_BYTES)); /* last tag */
+    build_unique_part(part, 0, 1);
+    TEST_ASSERT_TRUE(target_list_contains(&tl, part)); /* first tag */
+}
+
+/* Kill: the same two defects, reached through parts arriving backwards, with
+ * the high parts repeated -- a repeat of part 31 must be a duplicate, not a
+ * second copy of its 26 tags. */
+static void test_a_full_list_arriving_backwards_with_repeats_lands_exactly_once(void)
+{
+    static target_list_t tl;
+    target_list_init(&tl);
+    uint8_t part[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+
+    for (int seq = TARGET_LIST_MAX_PARTS - 1; seq >= 1; seq--) {
+        build_unique_part(part, (uint8_t)seq, TARGET_LIST_FRAME_MAX_TAGS);
+        TEST_ASSERT_EQUAL(TARGET_LIST_PART_ACCEPTED,
+                          target_list_apply_part(&tl, 3, (uint16_t)seq, TARGET_LIST_MAX_PARTS,
+                                                 TARGET_LIST_FRAME_MAX_TAGS, part));
+        if (seq >= 30) {
+            TEST_ASSERT_EQUAL(TARGET_LIST_PART_DUPLICATE,
+                              target_list_apply_part(&tl, 3, (uint16_t)seq, TARGET_LIST_MAX_PARTS,
+                                                     TARGET_LIST_FRAME_MAX_TAGS, part));
+        }
+    }
+    build_unique_part(part, 0, 4); /* a short part 0 is fine too */
+    TEST_ASSERT_EQUAL(TARGET_LIST_PART_COMPLETED,
+                      target_list_apply_part(&tl, 3, 0, TARGET_LIST_MAX_PARTS, 4, part));
+    TEST_ASSERT_EQUAL_UINT16((TARGET_LIST_MAX_PARTS - 1) * TARGET_LIST_FRAME_MAX_TAGS + 4,
+                             target_list_count(&tl));
+}
+
+/* The whole committed list survives NVS: the blob buffer apps/reader/main.c
+ * uses (TARGET_LIST_BLOB_MAX_BYTES) holds the largest list exactly, and the
+ * reply is split back into the same 32 frames. */
+static void test_the_largest_list_round_trips_through_the_blob_and_the_reply(void)
+{
+    static target_list_t tl, back;
+    target_list_init(&tl);
+    uint8_t part[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    for (uint8_t seq = 0; seq < TARGET_LIST_MAX_PARTS; seq++) {
+        build_unique_part(part, seq, TARGET_LIST_FRAME_MAX_TAGS);
+        target_list_apply_part(&tl, 12, seq, TARGET_LIST_MAX_PARTS, TARGET_LIST_FRAME_MAX_TAGS,
+                               part);
+    }
+
+    static uint8_t blob[TARGET_LIST_BLOB_MAX_BYTES];
+    size_t len = target_list_serialize(&tl, blob, sizeof(blob));
+    TEST_ASSERT_EQUAL_UINT32(TARGET_LIST_BLOB_MAX_BYTES, len);
+    TEST_ASSERT_EQUAL_UINT32(0, target_list_serialize(&tl, blob, sizeof(blob) - 1));
+
+    TEST_ASSERT_TRUE(target_list_deserialize(&back, blob, len));
+    TEST_ASSERT_EQUAL_UINT16(12, target_list_version(&back));
+    TEST_ASSERT_EQUAL_UINT16(TARGET_LIST_MAX_TAGS, target_list_count(&back));
+
+    TEST_ASSERT_EQUAL_UINT16(TARGET_LIST_MAX_PARTS, target_list_reply_frame_count(&back));
+    uint16_t version, seq_total;
+    uint8_t count;
+    TEST_ASSERT_TRUE(target_list_build_reply_frame(&back, TARGET_LIST_MAX_PARTS - 1, &version,
+                                                   &seq_total, &count, part));
+    TEST_ASSERT_EQUAL_UINT16(TARGET_LIST_MAX_PARTS, seq_total);
+    TEST_ASSERT_EQUAL_UINT8(TARGET_LIST_FRAME_MAX_TAGS, count);
+    TEST_ASSERT_FALSE(target_list_build_reply_frame(&back, TARGET_LIST_MAX_PARTS, &version,
+                                                    &seq_total, &count, part));
 }
 
 /* ---- A non-final part need not be a full frame ----------------------------
@@ -660,6 +765,9 @@ int main(void)
     RUN_TEST(test_a_newer_version_preempts_an_open_reassembly);
     RUN_TEST(test_a_stale_straggler_after_a_newer_version_started_does_not_reset_it);
     RUN_TEST(test_a_list_too_long_to_hold_fails_loudly_without_touching_the_old_list);
+    RUN_TEST(test_a_full_32_part_list_completes_only_on_its_last_part);
+    RUN_TEST(test_a_full_list_arriving_backwards_with_repeats_lands_exactly_once);
+    RUN_TEST(test_the_largest_list_round_trips_through_the_blob_and_the_reply);
     RUN_TEST(test_a_short_non_final_part_is_accepted);
     RUN_TEST(test_a_seq_at_or_past_seq_total_is_refused);
     RUN_TEST(test_serialize_then_deserialize_round_trips_the_committed_list);

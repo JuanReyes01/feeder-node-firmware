@@ -16,6 +16,15 @@
  * like rfid_frame takes bytes instead of reading a UART. The caller (an app
  * under apps/) owns the one gpio_set_level() call and the one clock read
  * per loop iteration; nothing here blocks or sleeps.
+ *
+ * Which mode the trap shows is components/local_trap's
+ * local_trap_led_mode(): while the trap's cycle is ARMING, ARMED or FIRED,
+ * that state; while IDLE, the link to the station (UNPAIRED until it reaches
+ * the gateway, CONNECTED once it does). The modes were designed when the trap
+ * was two boards, a reader showing the link and a release board showing the
+ * cycle (retired December 2026); the per-mode comments below still name the
+ * board each mode was first drawn for, and their reasoning about telling the
+ * modes apart holds unchanged on the one board that shows them all now.
  */
 #ifndef STATUS_LED_H
 #define STATUS_LED_H

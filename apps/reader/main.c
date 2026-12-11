@@ -1,90 +1,45 @@
-/* Device 1 — reader, phases P1 + P2.
+/* The trap: one ESP32 that reads the RFID antenna, drives the latch servo
+ * and talks to the station. Every trap in the field is this app, built as
+ * [env:trap_pcb].
  *
- * Reads the RFID module and, when a tag on the node's own target list
- * passes while the trap is armed, asks its paired release to fire. That
- * list is not compiled in: it arrives over SET_TARGETS (0x83), is
- * reassembled and held by components/target_list (host-tested on its own),
- * and survives a reboot in NVS -- see restore_targets_from_nvs()/
+ * Reads the RFID module and, when a tag on the trap's own list of interest
+ * passes while the trap is armed and capturing, releases the latch on this
+ * board's own servo and reports CAPTURED. That list is not compiled in: it
+ * arrives over SET_TARGETS (0x83), is reassembled and held by
+ * components/target_list (host-tested on its own), and survives a reboot
+ * in NVS -- see restore_targets_from_nvs()/
  * persist_targets_after_set_targets() below, and target_list.h's own header
  * comment for why NVS, not RAM-only, was the right call: a node that
  * reboots in the field and cannot reach the station must report the list it
- * genuinely holds, never a version it has silently lost. A capture is
- * reported to the station only once the release confirms it
- * fired (components/pending_capture) -- not the instant FIRE is sent, which
- * this bench's own P0 bring-up found reported captures for a servo that
- * never moved. An unconfirmed fire is reported as a FAULT instead
- * (STATION_FAULT_SERVO_STALLED), and a release that stops answering at all
- * is reported the same way (STATION_FAULT_RELEASE_UNREACHABLE,
- * components/peer_liveness) rather than keeping the trap shown as armed.
+ * genuinely holds, never a version it has silently lost.
  *
- * P2 adds the station link: HEARTBEAT/CAPTURED/FAULT uplink and ARM/DISARM
- * downlink, framed with COBS over the same USB-serial port the board is
- * flashed and console-logged through (UART0) -- see station_uart_init()'s
- * comment for why that is not "free" the way P1's assumption first read.
+ * The station link: HEARTBEAT/CAPTURED/FAULT/READS uplink and ARM/DISARM/
+ * SET_TARGETS/TIME_SYNC/... downlink (docs/protocol/messages.md). The live
+ * build carries it over ESP-NOW to the gateway, directly or through another
+ * trap acting as relay (STATION_LINK_GATEWAY); without that flag it rides
+ * UART0, framed with COBS -- see station_uart_init()'s comment for why that
+ * is not "free".
  *
- * The architecture consequence of the arm/fire cycle landing on device 2
- * (components/trap_cycle): THIS FILE NO LONGER DECIDES WHETHER THE TRAP IS
- * ARMED. Before that cycle existed, node_state's `armed` bit was this
- * file's own flag, flipped by an ARM/DISARM downlink. That can no longer be
- * true -- the trap is armed because the release's servo is physically
- * holding against its stop, and only the release can know that. So:
+ * The arm/fire cycle is components/trap_cycle, owned here (local_cycle
+ * below) and synced into node_state once per loop pass by
+ * components/local_trap (local_trap_sync_node_state()):
  *
- *   - apply_release_state() mirrors whatever LINK_MSG_RELEASE_STATE last
- *     reported into node_state, by calling the same
- *     station_node_state_arm()/disarm()/mark_fired() this file already had
- *     -- their own FIRED/FAULT guards, unchanged, are what stop a stale or
- *     reordered mirror update from clobbering a fault already reported or a
- *     capture already confirmed.
- *   - ARM can no longer arm anything: no downlink can stand in for a person
- *     placing the cord. Silently dropping it was rejected -- the operator's
- *     command would then sit "pending" on the station's page forever, the
- *     same stale, unexplained state docs/pending.md already names as this
- *     project's worst failure shape -- so it is answered with a FAULT
- *     uplink instead (STATION_FAULT_ARM_REQUIRES_PRESENCE), the one uplink
- *     channel this firmware has that actually reaches the operator.
- *   - DISARM is now real: forwarded to the release over the trigger link
- *     (LINK_MSG_DISARM), which releases the mechanism -- without recording
- *     a capture -- rather than this file merely flipping a local bit while
- *     a wound servo keeps stalling against its stop.
- *
- * READER_LOCAL_SERVO (a new build, alongside STATION_LINK_GATEWAY above,
- * the same additive way): the servo signal was physically rewired from the
- * release board's own PWM pin onto THIS
- * board's GPIO26 -- one ESP32 is now the whole trap, and arming is a
- * command from the station instead of a button at the feeder. Every
- * paragraph above describes the two-board split and is otherwise
- * unaffected: docs/design.md 3.1's two-board design, apps/release/main.c
- * and the ESP-NOW trigger link all keep building and behaving exactly as
- * they do without this flag. With it:
- *
- *   - This file owns components/trap_cycle directly (local_cycle below)
- *     instead of mirroring a RELEASE_STATE report: ticked, swept, and
- *     synced into node_state once per loop pass (local_trap_sync_node_
- *     state(), components/local_trap) -- the same mapping
- *     apply_release_state() already used, now against a local cycle
- *     instead of a wire byte.
  *   - ARM starts the sweep (local_trap_on_arm(), calling
- *     trap_cycle_on_arm_press() -- UNGUARDED, allows a re-arm from FIRED)
- *     in place of STATION_FAULT_ARM_REQUIRES_PRESENCE; DISARM releases
- *     locally (local_trap_on_disarm()) in place of forward_disarm_to_
- *     release(). This answers messages.md's open question #3 ("can a
- *     fired trap be re-armed remotely") for this configuration: yes.
+ *     trap_cycle_on_arm_press() -- unguarded, allows a re-arm from FIRED);
+ *     DISARM releases the latch for maintenance (local_trap_on_disarm()).
+ *     Arming is a command from the station, not a button at the feeder.
  *   - A target tag drives trap_cycle_on_fire() against the local cycle
- *     directly, synchronously, in the same pass the tag was read -- no
- *     ESP-NOW round trip, no pending_capture (trap_cycle's own ARMED-only
- *     guard already refuses a second fire while FIRED).
- *   - check_release_liveness() never reports STATION_FAULT_RELEASE_
- *     UNREACHABLE in this build: there is no remote release to lose. See
- *     components/local_trap's own header comment for why this is a
- *     host-tested invariant, not merely an absence of code that happens to
- *     never trigger.
- *   - The SD write and its fsync (sd_record_append() below) are completely
- *     untouched by any of this, on purpose: this board's servo now shares
- *     this board's own power rail, and docs/design.md 3.1's own reasoning
- *     for the two-board split ("a firing servo cannot sag anything the
- *     reader depends on") no longer holds here by construction -- a
- *     mid-sweep brownout can still cost this line in flight, exactly as
- *     before, but never more than that.
+ *     synchronously, in the same pass the tag was read: trap_cycle's own
+ *     ARMED-only guard is what refuses a second fire while FIRED.
+ *   - The SD write and its fsync (sd_record_append() below) are untouched
+ *     by any of this, on purpose: the servo shares this board's power rail
+ *     with the SD card, RTC and radio, so a mid-sweep brownout can still
+ *     cost the line in flight, but never more than that.
+ *
+ * Until December 2026 this repository also built a two-board trap: this
+ * reader asked a separate release board (device 2, apps/release) to fire
+ * over ESP-NOW and mirrored its RELEASE_STATE reports. That board left the
+ * field and the code; docs/design.md 3.1 keeps the reasoning.
  *
  * Not here yet: VISIT, the collapsed station-facing summary docs/design.md
  * 3.3 describes -- "a feeding animal produces dozens of reads per visit; the
@@ -134,6 +89,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "capture_mode.h"
 #include "cobs.h"
 #include "hello_announce.h"
 #include "node_identity.h"
@@ -141,7 +97,6 @@
 #include "local_trap.h"
 #include "pcf8523.h"
 #include "peer_liveness.h"
-#include "pending_capture.h"
 #include "reads_batch.h"
 #include "rfid_frame.h"
 #include "sd_record.h"
@@ -161,25 +116,17 @@
  * already included above, and this build reuses all three exactly as the
  * trigger link itself already does. */
 
-/* The single-board trap build: this board's GPIO26 now carries the servo
- * PWM signal that used to leave this board entirely over ESP-NOW -- see
- * this file's own header comment. driver/ledc.h is the one new include this
- * adds; everything else (trap_cycle.h, local_trap.h, servo_pwm.h) is
- * already included above, unconditionally, since apply_release_state()
- * (the two-board build's own mirror) already needed trap_cycle.h and now
- * shares its mapping with this build through local_trap.h. */
-#ifdef READER_LOCAL_SERVO
+/* The servo's PWM (LEDC) and the latch angles saved in NVS. */
 #include "driver/ledc.h"
 #include "trap_calibration.h"
-#endif /* READER_LOCAL_SERVO */
 
 static const char *TAG = "reader";
 
 /* Who this trap is on the station link: taken from the board's own MAC at boot
  * (components/node_identity), so every trap runs the same firmware and
  * introduces itself. A bench build can still force one with -DTRAP_NODE_ID
- * (not -DNODE_ID: every app is compiled into every image, and
- * apps/release/main.c defines its own NODE_ID). */
+ * (not -DNODE_ID: every app is compiled into every image, so a name that
+ * generic could collide with another app's). */
 static uint16_t self_node_id;
 
 static void choose_node_id(void)
@@ -193,18 +140,7 @@ static void choose_node_id(void)
 #endif
 }
 
-#ifndef READER_LOCAL_SERVO
-/* A bird at the feeder produces dozens of reads. Fire once, then hold off.
- * Only ask_the_release_to_fire() uses this: the single-board build's own
- * gate is trap_cycle's ARMED-only guard on trap_cycle_on_fire() instead --
- * see that call site's own comment for why a cooldown timer is not needed
- * there. */
-#define FIRE_COOLDOWN_MS 5000
-#endif /* READER_LOCAL_SERVO */
 
-static uint8_t release_mac[TRIGGER_LINK_MAC_BYTES];
-static bool paired = false;
-static peer_liveness_t release_liveness;
 
 #ifdef STATION_LINK_GATEWAY
 /* The gateway this build's station link rides -- discovered the same way
@@ -259,19 +195,9 @@ static void pair_with(const uint8_t mac[TRIGGER_LINK_MAC_BYTES], bool relay, uin
                       int8_t rssi, int64_t at_us);
 #endif /* STATION_LINK_GATEWAY */
 
-/* When the tag was parsed. The number that matters is from here to the
- * release's confirmation: everything the animal's presence has to outlast. */
+/* When the tag was parsed: the start of the "tag to latch released" time
+ * the fire path logs. */
 static int64_t tag_seen_us = 0;
-#ifndef READER_LOCAL_SERVO
-static int64_t last_fire_us = 0;
-#endif /* READER_LOCAL_SERVO */
-
-/* Tracks the one fire this reader can have in flight at a time, from the
- * moment FIRE is sent to the moment the release confirms it, says it could
- * not, or the timeout runs out -- see components/pending_capture. This is
- * the fix for the bug this repository's bench found: a capture used to be
- * reported the instant FIRE was sent, not when it was confirmed. */
-static pending_capture_t capture;
 
 /* Every tag this reader reads, batched for the READS (0x06) uplink -- not
  * only the ones on the target list, closing the gap messages.md's own note
@@ -306,15 +232,171 @@ static target_list_t targets;
  * output -- version(2) + count(2) + tag[7] * count. Chosen names are
  * arbitrary; nothing else in this firmware reads or writes this namespace,
  * so there is no collision to guard against, unlike trigger_link.c's own
- * NVS use (Wi-Fi/ESP-NOW's, entirely separate). */
+ * NVS use (Wi-Fi/ESP-NOW's, entirely separate).
+ *
+ * Its own partition since 2026-12-07 (partitions.csv, `nvs_tgt`, 64 KB): a
+ * full list is now up to TARGET_LIST_BLOB_MAX_BYTES (5,828 bytes), and NVS
+ * keeps the old copy until the new one is committed, which the default 24 KB
+ * `nvs` partition -- shared with the calibration, the trap state, Wi-Fi's own
+ * keys -- cannot be counted on to fit. The default partition is left exactly
+ * where it was, so flashing this does not lose the calibration.
+ *
+ * The list used to live in the default partition, under the same namespace
+ * and key. targets_storage_init() moves it across once, the first time this
+ * firmware boots, so a trap does not come back from the update with no list
+ * (TARGETS_NVS_MOVED_KEY records that the new partition has been formatted
+ * and the move is done). A build flashed without the new partition table
+ * has no `nvs_tgt`: it falls back to the default partition, as before, and
+ * says so in the log. */
 #define TARGETS_NVS_NAMESPACE "targets"
 #define TARGETS_NVS_KEY       "list"
+#define TARGETS_NVS_PARTITION "nvs_tgt"
+#define TARGETS_NVS_MOVED_KEY "moved"
+
+/* Where the list is read and written: TARGETS_NVS_PARTITION once
+ * targets_storage_init() has brought it up, NVS_DEFAULT_PART_NAME if it could
+ * not. */
+static const char *targets_nvs_partition = NVS_DEFAULT_PART_NAME;
+
+/* One buffer for every read and write of the blob, never on a task's stack
+ * (5.8 KB). Only the logic task touches it: targets_storage_init() and
+ * restore_targets_from_nvs() run in reader_main() before the other tasks
+ * start, and persist_targets_after_set_targets() from the station dispatch,
+ * on this same task. */
+static uint8_t targets_blob[TARGET_LIST_BLOB_MAX_BYTES];
+
+/* Reads the stored blob from `partition` into targets_blob. Returns its
+ * length, or 0 if there is none (or it does not fit this build). */
+static size_t read_targets_blob(const char *partition)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(partition, TARGETS_NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        return 0;
+    }
+    size_t len = 0;
+    err = nvs_get_blob(handle, TARGETS_NVS_KEY, NULL, &len);
+    if (err != ESP_OK || len == 0 || len > sizeof(targets_blob)) {
+        if (err == ESP_OK && len > sizeof(targets_blob)) {
+            ESP_LOGW(TAG, "targets: stored blob (%u bytes) is larger than this build can hold, ignoring it",
+                     (unsigned)len);
+        }
+        nvs_close(handle);
+        return 0;
+    }
+    err = nvs_get_blob(handle, TARGETS_NVS_KEY, targets_blob, &len);
+    nvs_close(handle);
+    return (err == ESP_OK) ? len : 0;
+}
+
+/* Writes targets_blob[0..len) to `partition` and commits it. */
+static esp_err_t write_targets_blob(const char *partition, size_t len)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(partition, TARGETS_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(handle, TARGETS_NVS_KEY, targets_blob, len);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+/* Brings up TARGETS_NVS_PARTITION and, the first time, formats it and moves
+ * the list across from the default partition (see the comment above
+ * TARGETS_NVS_NAMESPACE). Must run after trigger_link_init(), which brings up
+ * the default partition, and before restore_targets_from_nvs(). Never fatal:
+ * a trap whose list cannot be stored still hunts it from RAM until the next
+ * reboot, the same stance persist_targets_after_set_targets() takes. */
+static void targets_storage_init(void)
+{
+    uint8_t moved = 0;
+    nvs_handle_t handle;
+    if (nvs_open(TARGETS_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        (void)nvs_get_u8(handle, TARGETS_NVS_MOVED_KEY, &moved);
+        nvs_close(handle);
+    }
+
+    esp_err_t err = ESP_OK;
+    if (!moved) {
+        /* Whatever these sectors held before the partition table changed
+         * (the old app image started here) is not NVS: wipe it once. */
+        err = nvs_flash_erase_partition(TARGETS_NVS_PARTITION);
+    }
+    if (err == ESP_OK) {
+        err = nvs_flash_init_partition(TARGETS_NVS_PARTITION);
+        /* Any failure but "no such partition" gets one wipe and a second try:
+         * the list is the only thing kept here, and the station resends it.
+         * (ESP_ERR_NVS_NO_FREE_PAGES / _NEW_VERSION_FOUND are the usual ones,
+         * also after an older firmware's app image was flashed over it.) */
+        if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+            err = nvs_flash_erase_partition(TARGETS_NVS_PARTITION);
+            if (err == ESP_OK) {
+                err = nvs_flash_init_partition(TARGETS_NVS_PARTITION);
+            }
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "targets: partition '%s' unavailable (%s) -- storing the list in the default NVS "
+                      "partition, which a long list may not fit. Flash with partitions.csv.",
+                 TARGETS_NVS_PARTITION, esp_err_to_name(err));
+        targets_nvs_partition = NVS_DEFAULT_PART_NAME;
+        return;
+    }
+    targets_nvs_partition = TARGETS_NVS_PARTITION;
+    if (moved) {
+        return;
+    }
+
+    /* First boot on the new layout: copy the old list across, only if it
+     * passes target_list_deserialize()'s own checks. Order matters for a
+     * power cut halfway: the copy is committed first, then the "moved"
+     * mark, and only then is the old key erased -- so a cut at any point
+     * either repeats the whole move or leaves a harmless leftover. */
+    size_t len = read_targets_blob(NVS_DEFAULT_PART_NAME);
+    if (len != 0) {
+        /* Checked by deserializing into `targets` itself, which is still
+         * empty at this point; restore_targets_from_nvs() reads it back from
+         * the new partition right after this, the same bytes. */
+        if (target_list_deserialize(&targets, targets_blob, len)) {
+            err = write_targets_blob(TARGETS_NVS_PARTITION, len);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "targets: could not move the list to '%s' (%s); will retry next boot",
+                         TARGETS_NVS_PARTITION, esp_err_to_name(err));
+                return;
+            }
+            ESP_LOGI(TAG, "targets: moved version %u, %u tags, to partition '%s'",
+                     (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets),
+                     TARGETS_NVS_PARTITION);
+        }
+    }
+    err = nvs_open(TARGETS_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, TARGETS_NVS_MOVED_KEY, 1);
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        if (err == ESP_OK && len != 0) {
+            (void)nvs_erase_key(handle, TARGETS_NVS_KEY);
+            (void)nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        /* The next boot will format the partition again and lose whatever
+         * list was stored there since -- the station resends it, but say so. */
+        ESP_LOGW(TAG, "targets: could not record the move in the default NVS (%s); "
+                      "the next boot formats '%s' again",
+                 esp_err_to_name(err), TARGETS_NVS_PARTITION);
+    }
+}
 
 /* Restores the committed target list this node held before its last
- * reboot, if any. Called once, after trigger_link_init() has already run
- * nvs_flash_init() (this function does not initialise NVS itself -- it only
- * reads from a partition something else already brought up). A node that
- * has never received SET_TARGETS, or whose NVS entry does not exist yet
+ * reboot, if any. Called once, after targets_storage_init(). A node that has
+ * never received SET_TARGETS, or whose NVS entry does not exist yet
  * (ESP_ERR_NVS_NOT_FOUND), is left at target_list_init()'s own honest
  * "nothing yet" state (version 0) -- not an error, just this node's real
  * starting condition. A blob that exists but fails
@@ -325,39 +407,13 @@ static target_list_t targets;
  * one. */
 static void restore_targets_from_nvs(void)
 {
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(TARGETS_NVS_NAMESPACE, NVS_READONLY, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGI(TAG, "targets: no NVS entry yet (%s), starting with no list",
-                 esp_err_to_name(err));
+    size_t len = read_targets_blob(targets_nvs_partition);
+    if (len == 0) {
+        ESP_LOGI(TAG, "targets: no stored list in '%s', starting with no list", targets_nvs_partition);
         return;
     }
 
-    size_t len = 0;
-    err = nvs_get_blob(handle, TARGETS_NVS_KEY, NULL, &len);
-    if (err != ESP_OK || len == 0) {
-        ESP_LOGI(TAG, "targets: NVS read failed (%s), starting with no list",
-                 esp_err_to_name(err));
-        nvs_close(handle);
-        return;
-    }
-
-    uint8_t blob[4 + TARGET_LIST_MAX_TAGS * TARGET_LIST_TAG_BYTES];
-    if (len > sizeof(blob)) {
-        ESP_LOGW(TAG, "targets: stored blob (%u bytes) is larger than this build can hold, ignoring it",
-                 (unsigned)len);
-        nvs_close(handle);
-        return;
-    }
-    err = nvs_get_blob(handle, TARGETS_NVS_KEY, blob, &len);
-    nvs_close(handle);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "targets: NVS read failed on the second pass (%s), starting with no list",
-                 esp_err_to_name(err));
-        return;
-    }
-
-    if (target_list_deserialize(&targets, blob, len)) {
+    if (target_list_deserialize(&targets, targets_blob, len)) {
         ESP_LOGI(TAG, "targets: restored version %u, %u tags, from NVS",
                  (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets));
     } else {
@@ -375,30 +431,148 @@ static void restore_targets_from_nvs(void)
  * whatever NVS still holds -- never a silently wrong list. */
 static void persist_targets_after_set_targets(void)
 {
-    uint8_t blob[4 + TARGET_LIST_MAX_TAGS * TARGET_LIST_TAG_BYTES];
-    size_t len = target_list_serialize(&targets, blob, sizeof(blob));
+    size_t len = target_list_serialize(&targets, targets_blob, sizeof(targets_blob));
     if (len == 0) {
         ESP_LOGW(TAG, "targets: serialize failed, NVS not updated");
         return;
     }
 
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(TARGETS_NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "targets: NVS open for write failed (%s)", esp_err_to_name(err));
-        return;
-    }
-    err = nvs_set_blob(handle, TARGETS_NVS_KEY, blob, len);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
+    esp_err_t err = write_targets_blob(targets_nvs_partition, len);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "targets: NVS write failed (%s) -- version %u is applied in RAM but not yet durable",
                  esp_err_to_name(err), (unsigned)target_list_version(&targets));
     } else {
         ESP_LOGI(TAG, "targets: version %u, %u tags, persisted to NVS",
                  (unsigned)target_list_version(&targets), (unsigned)target_list_count(&targets));
+    }
+}
+
+/* ---- Capture mode (components/capture_mode), persisted -------------------
+ * Whether this trap fires on its list, and the automatic daily pause (SET_
+ * CAPTURE 0x8A, messages.md, 2026-12-07). Its own namespace in the default
+ * NVS, written only when capture_mode_apply()/capture_mode_tick() report a
+ * change: a few writes a day at most. Nothing stored -- a new trap, or the
+ * first boot of this firmware -- leaves capture_mode_init()'s paused state:
+ * nobody has told the trap to hunt yet.
+ *
+ * The last manual close (CLOSE_NOW 0x8B) is kept beside it, so a CLOSE_NOW
+ * the station resends after a reboot is answered with the same CAPTURED
+ * instead of releasing the trap a second time. Serialised by hand, 13 bytes:
+ * close_id (2), tag (7), epoch (4), little endian. */
+#define CAPTURE_NVS_NAMESPACE "capture"
+#define CAPTURE_NVS_KEY_ON    "on"
+#define CAPTURE_NVS_KEY_AT    "at"
+#define CAPTURE_NVS_KEY_DAY   "day"
+#define CAPTURE_NVS_KEY_CLOSE "close"
+#define MANUAL_CLOSE_BLOB_BYTES (2 + RFID_TAG_BYTES + 4)
+
+static capture_mode_t capture_mode;
+
+typedef struct {
+    uint16_t close_id; /* 0: no manual close yet */
+    uint8_t tag[RFID_TAG_BYTES]; /* all zeros when no tag was read just before */
+    uint32_t epoch;
+} manual_close_t;
+
+static manual_close_t last_close;
+
+static void persist_capture_mode(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(CAPTURE_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "capture: NVS open failed (%s), mode applied in RAM only",
+                 esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_u8(handle, CAPTURE_NVS_KEY_ON, capture_mode.capturing ? 1 : 0);
+    if (err == ESP_OK) {
+        err = nvs_set_u16(handle, CAPTURE_NVS_KEY_AT, capture_mode.pause_at_min);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u32(handle, CAPTURE_NVS_KEY_DAY, capture_mode.handled_day);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "capture: NVS write failed (%s), mode applied in RAM only",
+                 esp_err_to_name(err));
+    }
+}
+
+static void persist_last_close(void)
+{
+    uint8_t blob[MANUAL_CLOSE_BLOB_BYTES];
+    blob[0] = (uint8_t)(last_close.close_id & 0xFF);
+    blob[1] = (uint8_t)(last_close.close_id >> 8);
+    memcpy(&blob[2], last_close.tag, RFID_TAG_BYTES);
+    for (int i = 0; i < 4; i++) {
+        blob[2 + RFID_TAG_BYTES + i] = (uint8_t)((last_close.epoch >> (8 * i)) & 0xFF);
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(CAPTURE_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, CAPTURE_NVS_KEY_CLOSE, blob, sizeof(blob));
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "close: NVS write failed (%s) -- a resend after a reboot could close again",
+                 esp_err_to_name(err));
+    }
+}
+
+/* Called once at boot, after NVS is up (targets_storage_init()'s own
+ * requirement). Every read failure leaves the paused default. */
+static void restore_capture_mode(void)
+{
+    capture_mode_init(&capture_mode);
+    memset(&last_close, 0, sizeof(last_close));
+
+    nvs_handle_t handle;
+    if (nvs_open(CAPTURE_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        uint8_t on = 0;
+        if (nvs_get_u8(handle, CAPTURE_NVS_KEY_ON, &on) == ESP_OK) {
+            uint16_t at = CAPTURE_MODE_NO_PAUSE;
+            uint32_t day = 0;
+            uint16_t stored_at = 0;
+            uint32_t stored_day = 0;
+            if (nvs_get_u16(handle, CAPTURE_NVS_KEY_AT, &stored_at) == ESP_OK) {
+                at = stored_at;
+            }
+            if (nvs_get_u32(handle, CAPTURE_NVS_KEY_DAY, &stored_day) == ESP_OK) {
+                day = stored_day;
+            }
+            capture_mode_restore(&capture_mode, on != 0, at, day);
+        }
+        uint8_t blob[MANUAL_CLOSE_BLOB_BYTES];
+        size_t len = sizeof(blob);
+        if (nvs_get_blob(handle, CAPTURE_NVS_KEY_CLOSE, blob, &len) == ESP_OK &&
+            len == sizeof(blob)) {
+            last_close.close_id = (uint16_t)(blob[0] | (blob[1] << 8));
+            memcpy(last_close.tag, &blob[2], RFID_TAG_BYTES);
+            last_close.epoch = (uint32_t)blob[2 + RFID_TAG_BYTES] |
+                               ((uint32_t)blob[3 + RFID_TAG_BYTES] << 8) |
+                               ((uint32_t)blob[4 + RFID_TAG_BYTES] << 16) |
+                               ((uint32_t)blob[5 + RFID_TAG_BYTES] << 24);
+        }
+        nvs_close(handle);
+    }
+#ifdef READER_START_ARMED
+    /* Bring-up builds fire from a tag with no station at all: nothing could
+     * ever resume them. The same exception READER_START_ARMED already is. */
+    capture_mode.capturing = true;
+#endif
+    if (capture_mode.pause_at_min == CAPTURE_MODE_NO_PAUSE) {
+        ESP_LOGI(TAG, "capture: %s, no automatic pause",
+                 capture_mode.capturing ? "on" : "paused");
+    } else {
+        ESP_LOGI(TAG, "capture: %s, automatic pause at %u UTC min",
+                 capture_mode.capturing ? "on" : "paused", (unsigned)capture_mode.pause_at_min);
     }
 }
 
@@ -420,8 +594,8 @@ static uint16_t boot_count;
 /* Tracks HELLO's own ack-required retry for this boot -- see
  * components/hello_announce's header comment for the full argument this
  * fix exists to make. One instance, matching this firmware's one HELLO per
- * boot, the same "one instance per reader" reasoning pending_capture_t and
- * every other caller-owned state struct in this file already follows. */
+ * boot, the same "one instance per reader" reasoning every other
+ * caller-owned state struct in this file already follows. */
 static hello_announce_t hello;
 
 /* Reads this node's own boot counter from NVS, increments it once, and
@@ -484,7 +658,6 @@ static station_node_state_t node_state;
 static station_msg_id_seq_t station_msg_ids;
 static cobs_stream_t station_rx_stream;
 
-#ifdef READER_LOCAL_SERVO
 /* This board's own arm/fire cycle, and the servo that sweeps it -- see this
  * file's own header comment (READER_LOCAL_SERVO paragraph). Declared here,
  * with the rest of this file's globals, rather than down where servo_init()/
@@ -565,6 +738,13 @@ static bool report_interrupted_arm;
 static bool have_last_fired_tag;
 static uint8_t last_fired_tag[RFID_TAG_BYTES];
 static int64_t last_fired_us;
+/* The last tag read at all, listed or not: a manual close (CLOSE_NOW) names
+ * the bird that was at the antenna up to MANUAL_CLOSE_TAG_WINDOW_US before
+ * it, if any. */
+static bool have_last_read;
+static uint8_t last_read_tag[RFID_TAG_BYTES];
+static int64_t last_read_us;
+#define MANUAL_CLOSE_TAG_WINDOW_US (10LL * 1000000LL)
 
 static void set_maintenance(bool on)
 {
@@ -794,7 +974,6 @@ static void restore_trap_state_from_nvs(void)
         break; /* already logged above, or genuinely nothing to restore */
     }
 }
-#endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
 /* The one forward declaration in this file. dispatch_station_frame() is
@@ -827,56 +1006,13 @@ static uint32_t last_read_epoch = 0;
  * section describes. Revisit alongside the radio-gateway piece. */
 #define STATION_HEARTBEAT_PERIOD_MS 5000
 
-#ifndef READER_LOCAL_SERVO
-/* Asks whoever is out there to identify itself, so nobody has to copy a MAC
- * address by hand. Pairing this way is a bench convenience; the field version
- * keeps the peer in NVS and encrypts the link.
- *
- * Never called in the READER_LOCAL_SERVO build -- this board's servo is its
- * own GPIO, there is no release to discover, and a broadcast PING that will
- * never be answered is airtime and a boot-time delay spent on nothing. See
- * this file's own header comment and components/local_trap's for the
- * "must not fault for a release that no longer exists" invariant this
- * absence is half of (the other half is check_release_liveness() below). */
-static void discover_release(void)
-{
-    for (int attempt = 0; attempt < 10 && !paired; attempt++) {
-        trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
-
-        trigger_link_rx_t rx;
-        if (!trigger_link_receive(&rx, 500)) {
-            continue;
-        }
-
-        link_frame_t frame;
-        if (link_frame_decode(rx.raw, rx.len, &frame) &&
-            frame.msg_type == LINK_MSG_RELEASE_STATE) {
-            memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-            paired = true;
-            peer_liveness_mark_contact(&release_liveness, rx.received_us);
-            ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
-                     release_mac[0], release_mac[1], release_mac[2],
-                     release_mac[3], release_mac[4], release_mac[5]);
-        }
-    }
-
-    if (!paired) {
-        ESP_LOGW(TAG, "no release answered: reading tags, firing nothing");
-    }
-}
-#endif /* READER_LOCAL_SERVO */
 
 #ifdef STATION_LINK_GATEWAY
-/* Same shape as discover_release() above, deliberately: a broadcast probe,
- * whoever answers is the peer, no MAC copied by hand -- but a DIFFERENT
- * message pair (LINK_MSG_GATEWAY_HELLO / LINK_MSG_GATEWAY_PRESENT), never
- * PING/RELEASE_STATE. That is the whole safety argument this file's header
- * comment and link_frame.h's own comment on these four message types make:
- * a release's switch has no case for GATEWAY_HELLO (falls through to its
- * own `default:`, logged and ignored) and apps/gateway/main.c never
- * implements a case for PING -- so a reader running this build can never
- * pair its "fire the net" role with the box bridging its station traffic,
- * whichever one answers first on a shared channel. */
+/* A broadcast probe, whoever answers is the peer, no MAC copied by hand:
+ * LINK_MSG_GATEWAY_HELLO, answered by LINK_MSG_GATEWAY_PRESENT from the
+ * gateway or LINK_MSG_RELAY_PRESENT from a trap that reaches it (see
+ * link_frame.h's own comment on these message types). The gateway is
+ * preferred; a relay is taken only if no gateway answers. */
 static void discover_gateway(void)
 {
     for (int attempt = 0; attempt < 10 && !gateway_paired; attempt++) {
@@ -920,48 +1056,6 @@ static void discover_gateway(void)
 }
 #endif /* STATION_LINK_GATEWAY */
 
-#ifndef READER_LOCAL_SERVO
-/* Returns whether FIRE was actually sent. This is *not* whether a capture
- * happened -- ESP-NOW send is not delivery, and delivery is not proof the
- * servo moved. Sending FIRE only starts a pending_capture; whether it
- * becomes a genuine CAPTURED, a FAULT, or nothing at all (a stale/duplicate
- * outcome) is decided later, in service_the_link() and
- * check_pending_capture_timeout(), the moment -- or if -- the release
- * actually answers. Reporting a capture here, on send alone, was the bug
- * this fix closes.
- *
- * Never called in the READER_LOCAL_SERVO build: there is no ESP-NOW round
- * trip to make there, no "did it arrive" to wait on -- the tag-read loop
- * below calls trap_cycle_on_fire() against its own local cycle directly and
- * finds out synchronously, in the same pass. See this file's own header
- * comment (item 4: "a target tag drives the servo directly"). */
-static bool ask_the_release_to_fire(const uint8_t tag[RFID_TAG_BYTES])
-{
-    if (!paired) {
-        return false;
-    }
-    if (last_fire_us != 0 &&
-        (esp_timer_get_time() - last_fire_us) / 1000 < FIRE_COOLDOWN_MS) {
-        return false;
-    }
-
-    int64_t now = esp_timer_get_time();
-    if (!pending_capture_begin(&capture, tag, now)) {
-        /* A previous fire is still AWAITING confirmation -- see
-         * pending_capture.h's own doc comment for why a second, overlapping
-         * one is refused rather than started. FIRE_COOLDOWN_MS above
-         * already makes this rare in practice (it is far longer than
-         * PENDING_CAPTURE_TIMEOUT_US), but this is the state machine's own,
-         * independent guarantee, not dependent on that cooldown value. */
-        return false;
-    }
-
-    last_fire_us = now;
-    trigger_link_send(release_mac, LINK_MSG_FIRE, tag, RFID_TAG_BYTES);
-    ESP_LOGI(TAG, "FIRE sent");
-    return true;
-}
-#endif /* READER_LOCAL_SERVO */
 
 /* The station link rides UART0, the pins already wired to the board's onboard
  * USB-serial bridge -- confirmed against docs/hardware/wiring.md, which wires
@@ -1403,7 +1497,6 @@ static bool set_rtc(uint32_t epoch)
     return true;
 }
 
-#ifdef READER_LOCAL_SERVO
 /* CALIBRATION (0x08): answers a CALIBRATE (answers_msg_id = its msg_id), or
  * says unsolicited (0, STATION_CALIBRATION_UNSOLICITED) whether this trap is
  * calibrated and with which angles -- after every HELLO, so a station learns
@@ -1423,7 +1516,6 @@ static void send_calibration_report(uint16_t answers_msg_id, uint8_t action, uin
     size_t len = station_encode_calibration(&report, payload, sizeof(payload));
     (void)send_station_frame(STATION_MSG_CALIBRATION, 0, payload, (uint8_t)len);
 }
-#endif /* READER_LOCAL_SERVO */
 
 /* Builds and sends this boot's HELLO, ack_required set -- the one uplink in
  * this file that claims that flag, because it is the one uplink whose loss
@@ -1439,11 +1531,7 @@ static void send_hello(void)
 
     const station_hello_t hello_payload = {
         .fw_version = {fw_version[0], fw_version[1], fw_version[2]},
-#ifdef READER_LOCAL_SERVO
         .app = STATION_APP_TRAP,
-#else
-        .app = STATION_APP_READER,
-#endif
         /* Same committed-only value HEARTBEAT reports -- see that
          * function's own comment on why never a reassembly-in-progress
          * version. */
@@ -1456,10 +1544,8 @@ static void send_hello(void)
     uint16_t msg_id = send_station_frame(STATION_MSG_HELLO, LINK_FLAG_ACK_REQUIRED, payload,
                                           (uint8_t)len);
     hello_announce_note_sent(&hello, msg_id, esp_timer_get_time());
-#ifdef READER_LOCAL_SERVO
     /* Right behind HELLO, never before it: the station takes HELLO first. */
     send_calibration_report(0, STATION_CALIBRATION_UNSOLICITED, STATION_CALIBRATION_OK);
-#endif
 }
 
 /* Polled every loop pass, same shape as maybe_send_heartbeat() below, but
@@ -1478,6 +1564,26 @@ static void maybe_send_hello(void)
         send_hello();
     }
 }
+
+/* HEARTBEAT.flags: capture mode, and what the trap is doing that `state`
+ * cannot say (arming, calibrating, released for maintenance). */
+static uint8_t heartbeat_flags(void)
+{
+    uint8_t flags = capture_mode_is_capturing(&capture_mode) ? STATION_HEARTBEAT_FLAG_CAPTURING : 0;
+    flags |= local_trap_activity_flags(trap_cycle_state(&local_cycle), boot_arm_at_us >= 0,
+                                       calibrating, maintenance_disarmed);
+    return flags;
+}
+
+/* What the last HEARTBEAT said, so a change is reported at once instead of
+ * up to STATION_HEARTBEAT_PERIOD_MS later (2026-12-07: the station showed a
+ * trap that had just armed itself as idle for several seconds). 0xFF: none
+ * sent yet. */
+static uint8_t last_sent_state = 0xFF;
+static uint8_t last_sent_flags = 0xFF;
+/* A change never sends faster than this: a state that flickers costs at
+ * most 5 frames a second, not one per 50 ms loop pass. */
+#define HEARTBEAT_ON_CHANGE_MIN_GAP_MS 200
 
 static void send_heartbeat(void)
 {
@@ -1503,7 +1609,13 @@ static void send_heartbeat(void)
          * the clock was trustworthy, and whatever epoch that read actually
          * happened at from then on -- never "now", and never invented. */
         .last_read_epoch = last_read_epoch,
+        /* Capture mode (components/capture_mode) and activity: what the
+         * station shows, reported, never assumed from what it last sent. */
+        .flags = heartbeat_flags(),
+        .pause_at_utc_min = capture_mode.pause_at_min,
     };
+    last_sent_state = hb.state;
+    last_sent_flags = hb.flags;
 
     uint8_t payload[STATION_HEARTBEAT_PAYLOAD_BYTES];
     size_t len = station_encode_heartbeat(&hb, payload, sizeof(payload));
@@ -1513,8 +1625,10 @@ static void send_heartbeat(void)
 static void maybe_send_heartbeat(void)
 {
     int64_t now = esp_timer_get_time();
-    if (last_heartbeat_us != 0 &&
-        (now - last_heartbeat_us) / 1000 < STATION_HEARTBEAT_PERIOD_MS) {
+    const int64_t since_ms = (now - last_heartbeat_us) / 1000;
+    const bool changed = node_state.state != last_sent_state || heartbeat_flags() != last_sent_flags;
+    if (last_heartbeat_us != 0 && since_ms < STATION_HEARTBEAT_PERIOD_MS &&
+        !(changed && since_ms >= HEARTBEAT_ON_CHANGE_MIN_GAP_MS)) {
         return;
     }
     last_heartbeat_us = now;
@@ -1528,22 +1642,28 @@ static void maybe_send_heartbeat(void)
  * this line cannot drift from whatever the state machine actually decided,
  * which is exactly the mistake messages.md warns the station no longer
  * tolerates ("the station now reads that field rather than assuming FIRED"). */
-static void send_captured(const uint8_t tag[RFID_TAG_BYTES])
+static void send_captured_at(const uint8_t tag[RFID_TAG_BYTES], uint32_t epoch, uint8_t cause)
 {
     station_captured_t cap;
     memcpy(cap.tag, tag, RFID_TAG_BYTES);
+    cap.epoch = epoch;
+    cap.state_after = node_state.state;
+    cap.cause = cause; /* STATION_CAUSE_TARGET_LIST or _MANUAL */
+
+    uint8_t payload[STATION_CAPTURED_PAYLOAD_BYTES];
+    size_t len = station_encode_captured(&cap, payload, sizeof(payload));
+    (void)send_station_frame(STATION_MSG_CAPTURED, 0, payload, (uint8_t)len);
+}
+
+static void send_captured(const uint8_t tag[RFID_TAG_BYTES], uint8_t cause)
+{
     /* Honest the same way HEARTBEAT is: 0 while the clock is unset, a real
      * epoch once the RTC is trustworthy -- never dressed up either way.
      * This is a scientific record; see this file's own header comment on
      * why fabricating a timestamp here was never acceptable. */
     uint32_t epoch = 0;
     (void)current_epoch(&epoch);
-    cap.epoch = epoch;
-    cap.state_after = node_state.state;
-
-    uint8_t payload[STATION_CAPTURED_PAYLOAD_BYTES];
-    size_t len = station_encode_captured(&cap, payload, sizeof(payload));
-    (void)send_station_frame(STATION_MSG_CAPTURED, 0, payload, (uint8_t)len);
+    send_captured_at(tag, epoch, cause);
 }
 
 /* detail may be longer than this file wants to forward (see
@@ -1630,33 +1750,72 @@ static void send_reads(const char *reason)
  * contract), so this always sends at least one TARGETS frame, even for a
  * node that has never received SET_TARGETS -- that frame's own
  * targets_version (0) is what tells the station "no list yet" apart from
- * "a lost frame" or "this node never answered at all". */
+ * "a lost frame" or "this node never answered at all".
+ *
+ * Paced, since 2026-12-07: a full list is 32 frames, and written back to
+ * back they can overrun ESP-NOW's own transmit queue (esp_now_send() answers
+ * ESP_ERR_ESPNOW_NO_MEM, and send_station_frame() does not look) and the
+ * gateway's 115200-baud UART behind it (~18 ms per full frame). So this only
+ * (re)starts the answer; service_targets_reply(), called every main-loop
+ * pass, sends one frame per TARGETS_REPLY_GAP_MS. Nothing here waits: this is
+ * the task that decides to fire, and a 32-frame answer must not hold it for
+ * a second. */
+#define TARGETS_REPLY_GAP_MS 40
+static uint16_t targets_reply_next_seq = 0;
+static uint16_t targets_reply_total = 0; /* frames in the answer being sent; 0: none */
+static uint16_t targets_reply_version = 0;
+static int64_t targets_reply_last_us = 0;
+
 static void send_targets_reply(void)
 {
-    uint16_t frame_count = target_list_reply_frame_count(&targets);
+    /* A GET_TARGETS resent while the answer to the previous one is still
+     * going out does not start it over: the station keeps every part it
+     * already has (domain/targets_reassembly.py), so the rest completes it.
+     * A newly committed list always starts over -- its version differs. */
+    if (targets_reply_next_seq < targets_reply_total &&
+        targets_reply_version == target_list_version(&targets)) {
+        return;
+    }
+    targets_reply_version = target_list_version(&targets);
+    targets_reply_total = target_list_reply_frame_count(&targets);
+    targets_reply_next_seq = 0;
+    targets_reply_last_us = 0; /* the first frame goes out on the next pass */
+}
+
+static void service_targets_reply(void)
+{
+    if (targets_reply_next_seq >= targets_reply_total) {
+        return;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (targets_reply_last_us != 0 &&
+        now_us - targets_reply_last_us < (int64_t)TARGETS_REPLY_GAP_MS * 1000) {
+        return;
+    }
+
+    uint16_t version, seq_total;
+    uint8_t count;
     uint8_t tags[TARGET_LIST_FRAME_MAX_TAGS * TARGET_LIST_TAG_BYTES];
+    const uint16_t seq = targets_reply_next_seq;
+    if (!target_list_build_reply_frame(&targets, seq, &version, &seq_total, &count, tags)) {
+        targets_reply_next_seq = targets_reply_total; /* the list shrank under us: stop */
+        return;
+    }
 
-    for (uint16_t seq = 0; seq < frame_count; seq++) {
-        uint16_t version, seq_total;
-        uint8_t count;
-        if (!target_list_build_reply_frame(&targets, seq, &version, &seq_total, &count, tags)) {
-            break; /* cannot happen: seq stays below target_list_reply_frame_count(&targets) */
-        }
-
-        const station_set_targets_t part = {
-            .targets_version = version,
-            .seq = seq,
-            .seq_total = seq_total,
-            .count = count,
-            .tags = (count != 0) ? tags : NULL,
-        };
-        uint8_t payload[TARGET_LIST_WIRE_PAYLOAD_MAX];
-        size_t len = station_encode_targets(&part, payload, sizeof(payload));
-        if (len == 0) {
-            break; /* cannot happen: a chunk this size always fits TARGET_LIST_WIRE_PAYLOAD_MAX */
-        }
+    const station_set_targets_t part = {
+        .targets_version = version,
+        .seq = seq,
+        .seq_total = seq_total,
+        .count = count,
+        .tags = (count != 0) ? tags : NULL,
+    };
+    uint8_t payload[TARGET_LIST_WIRE_PAYLOAD_MAX];
+    size_t len = station_encode_targets(&part, payload, sizeof(payload));
+    if (len != 0) { /* 0 cannot happen: a chunk this size always fits TARGET_LIST_WIRE_PAYLOAD_MAX */
         (void)send_station_frame(STATION_MSG_TARGETS, 0, payload, (uint8_t)len);
     }
+    targets_reply_next_seq = (uint16_t)(seq + 1);
+    targets_reply_last_us = now_us;
 }
 
 /* microSD over SPI (Adalogger FeatherWing): this reader's own raw record,
@@ -1682,9 +1841,9 @@ static void send_targets_reply(void)
  *
  * "An SD write must never block the trigger path" is this feature's one
  * hard rule. sd_record_append() is called from the tag-read loop below, but
- * strictly AFTER ask_the_release_to_fire() has already run for that same
- * read -- never before it, never interleaved with it. FIRE is an ESP-NOW
- * send, microseconds; fopen/fwrite/fsync on a card that is slow, absent, or
+ * strictly AFTER the fire decision has already run for that same read --
+ * never before it, never interleaved with it. Releasing the latch is a PWM
+ * write, microseconds; fopen/fwrite/fsync on a card that is slow, absent, or
  * wedged carries no such bound, and this codebase has already found what an
  * unbounded write on a shared path costs: the station hung once because
  * gateway.write_frame() blocked on a serial.Serial with no write timeout
@@ -1908,7 +2067,7 @@ static void maybe_retry_sd_mount(void)
 /* Appends one line for one tag read -- every read the module reports, not
  * only target matches; see components/sd_record's own header comment for
  * why. Called from the tag-read loop below, always after
- * ask_the_release_to_fire() has already run for that same read -- see this
+ * the fire decision has already run for that same read -- see this
  * section's header comment for the argument that ordering makes.
  *
  * epoch_utc/clock_trusted are passed through to sd_record_format_line()
@@ -2031,77 +2190,7 @@ static void storage_task(void *arg)
     }
 }
 
-/* RELEASE_STATE's payload width, this firmware's own choice: messages.md
- * names `state, pack_mv, last_fire_id` for this message but, unlike the
- * station link's uplink/downlink tables, does not pin widths for the
- * trigger link. state(1) + pack_mv(2) matches apps/release/main.c's own
- * encode_release_state(); last_fire_id is not implemented on either side
- * yet (no fire_id on this wire at all -- see pending_capture.h's own header
- * comment), so a shorter frame than this is treated as malformed rather
- * than partially trusted. */
-#define RELEASE_STATE_PAYLOAD_BYTES 3
 
-#ifndef READER_LOCAL_SERVO
-/* Mirrors the release's own reported trap_cycle state into this node's
- * station-facing node_state -- see this file's header comment on why the
- * reader no longer decides "armed" on its own.
- *
- * This is a REPORT arriving over the wire, not a command this file is
- * issuing -- the distinction station_proto.h draws between
- * station_node_state_mark_fired()/mark_fault()/mark_armed() (unconditional:
- * a fact the trap is stating about itself) and
- * station_node_state_arm()/disarm() (guarded: a request this node is asking
- * the trap to grant). Getting that distinction backwards is exactly the
- * bug this function used to have: TRAP_CYCLE_ARMED used to call
- * station_node_state_arm(), whose FIRED/FAULT guard exists to stop a
- * remote ARM downlink from re-arming blind -- but the person that guard
- * exists to require was the one standing at the trap pressing the button,
- * so a physically re-armed trap stayed stuck reporting `fired` forever.
- * TRAP_CYCLE_ARMED now calls station_node_state_mark_armed() instead, the
- * unconditional report added for exactly this call site -- see its own doc
- * comment in station_proto.h for why that guard must stay exactly as it is
- * for ARM/DISARM downlinks while this caller gets a different door.
- *
- * TRAP_CYCLE_FIRED already called an unconditional report
- * (station_node_state_mark_fired()) and needed no change: a FIRED
- * confirmation is exactly as authoritative arriving as a mirror as it is
- * arriving over LINK_MSG_FIRED directly (service_the_link() below already
- * calls the same function for that path).
- *
- * TRAP_CYCLE_IDLE and TRAP_CYCLE_ARMING both still call
- * station_node_state_disarm(), UNCHANGED, and its ARMED-only guard is not
- * the same mistake: neither IDLE nor ARMING is proof of anything. IDLE can
- * mean a genuine DISARM having completed (ARMED -> IDLE, which disarm()'s
- * guard grants), but it can just as easily mean a release that lost power
- * and rebooted (trap_cycle_init() always yields IDLE "regardless of
- * whatever was in memory before" -- trap_cycle.h's own comment) with no
- * person having done anything at all. ARMING is a sweep in progress, not a
- * completed act -- messages.md's `state` byte has no slot for it either
- * (idle/armed/fired/fault only), so this node cannot honestly claim ARMED
- * before the release's own wall_reached() does. Neither report is the kind
- * of confirmed, terminal fact that mark_armed() and mark_fired() are, so
- * neither may clear a FIRED or FAULT this reader already latched -- exactly
- * what disarm()'s existing guard already grants for free. Concretely: if
- * this node is FIRED and a person presses the release's arm button to
- * re-arm it, RELEASE_STATE reports ARMING first (guard keeps this node
- * reporting FIRED -- the last capture stands, nothing new is confirmed
- * yet) and then ARMED once the sweep completes (mark_armed() now clears
- * FIRED, per above) -- one clean flip from fired straight to armed, with no
- * misleading "idle" flash in between while the mechanism is still winding.
- *
- * The mapping itself now lives in components/local_trap
- * (local_trap_sync_node_state()), host-tested there -- this function is now
- * only the "a wire byte IS a trap_cycle_state_t" cast that only this,
- * two-board build needs. apps/reader/main.c's READER_LOCAL_SERVO build
- * calls local_trap_sync_node_state() directly, against its own local cycle,
- * with no wire byte in between -- see this file's own header comment. */
-static void apply_release_state(uint8_t release_state)
-{
-    local_trap_sync_node_state((trap_cycle_state_t)release_state, &node_state);
-}
-#endif /* READER_LOCAL_SERVO */
-
-/* Drains whatever the release has said. Called with no wait, from the loop. */
 #ifdef STATION_LINK_GATEWAY
 /* The way to the station opened: the gateway itself, or a relay trap. */
 static void pair_with(const uint8_t mac[TRIGGER_LINK_MAC_BYTES], bool relay, uint16_t relay_node_id,
@@ -2284,99 +2373,19 @@ static void service_the_link(void)
             continue;
         }
 
-        if (paired && memcmp(rx.peer, release_mac, TRIGGER_LINK_MAC_BYTES) == 0) {
-            /* Any frame from the paired release is proof it is here, now --
-             * not only a reply to a keepalive ping. See peer_liveness.h's
-             * own doc comment. */
-            peer_liveness_mark_contact(&release_liveness, rx.received_us);
-        }
-
 #ifdef STATION_LINK_GATEWAY
         if (gateway_paired && memcmp(rx.peer, gateway_mac, TRIGGER_LINK_MAC_BYTES) == 0) {
-            /* Same rule as release_liveness above, the gateway's own
-             * direction: any frame from it is proof of contact, not only a
-             * reply to a keepalive HELLO. */
+            /* Any frame from the gateway is proof of contact, not only a
+             * reply to a keepalive HELLO. See peer_liveness.h's own doc
+             * comment. */
             peer_liveness_mark_contact(&gateway_liveness, rx.received_us);
             parent_contact_us = rx.received_us;
             parent_rssi = rx.rssi;
         }
 #endif /* STATION_LINK_GATEWAY */
 
-        if (frame.msg_type == LINK_MSG_FIRED) {
-            if (pending_capture_on_fired(&capture) == PENDING_CAPTURE_CONFIRMED) {
-                /* Only now is the trap genuinely fired: the release
-                 * confirmed it, not merely that FIRE was handed to
-                 * ESP-NOW -- see ask_the_release_to_fire()'s and
-                 * pending_capture.h's own comments. */
-                int64_t total_us = rx.received_us - tag_seen_us;
-                uint16_t servo_ms = frame.payload_len >= 2
-                                        ? (uint16_t)(frame.payload[0] | (frame.payload[1] << 8))
-                                        : 0;
-                station_node_state_mark_fired(&node_state);
-                send_captured(pending_capture_tag(&capture));
-                ESP_LOGI(TAG, "CONFIRMED: %" PRId64 " us from tag to confirmation "
-                              "(servo command %" PRIu16 " ms)", total_us, servo_ms);
-            }
-            /* else: IGNORED -- a stale or duplicate FIRED with nothing
-             * AWAITING (e.g. arriving after this fire's own timeout already
-             * reported a FAULT). See pending_capture_on_fired()'s doc
-             * comment; messages.md's own "every message must be safe to
-             * apply twice" extended to "a stale one is safe to ignore". */
-        } else if (frame.msg_type == LINK_MSG_FIRE_FAILED) {
-            if (pending_capture_on_fire_failed(&capture) == PENDING_CAPTURE_FAILED) {
-                uint8_t detail_len = frame.payload_len < FAULT_DETAIL_MAX
-                                          ? frame.payload_len
-                                          : FAULT_DETAIL_MAX;
-                station_node_state_mark_fault(&node_state);
-                send_fault(STATION_FAULT_SERVO_STALLED, frame.payload, detail_len);
-                ESP_LOGW(TAG, "the release could not fire");
-            }
-        }
-#ifndef READER_LOCAL_SERVO
-        /* This whole branch pairs with, and mirrors, a SEPARATE release
-         * board -- see this file's header comment and
-         * apply_release_state()'s own. This build owns its servo directly
-         * (READER_LOCAL_SERVO's own main-loop block calls
-         * local_trap_sync_node_state() against its local cycle every tick,
-         * no wire message involved), and discover_release() below never
-         * runs in this build, so a stray LINK_MSG_RELEASE_STATE from
-         * anywhere else on the same ESP-NOW channel must not be allowed to
-         * "pair" this trap with a release it does not have -- excluding
-         * this branch entirely, rather than trusting `paired` to simply
-         * never happen to become true, is what makes that airtight by
-         * construction instead of by luck. */
-        else if (frame.msg_type == LINK_MSG_RELEASE_STATE) {
-            if (!paired) {
-                /* A late answer to a discovery ping. discover_release() only
-                 * listened for five seconds at boot, so a release that was
-                 * still starting -- or simply not powered yet -- could
-                 * never be paired with afterwards, and the reader would
-                 * spend the rest of its life reading tags and firing
-                 * nothing. Pairing is not a boot-time event: accept the
-                 * reply whenever it arrives. */
-                memcpy(release_mac, rx.peer, TRIGGER_LINK_MAC_BYTES);
-                paired = true;
-                peer_liveness_mark_contact(&release_liveness, rx.received_us);
-                ESP_LOGI(TAG, "paired with release %02X:%02X:%02X:%02X:%02X:%02X",
-                         release_mac[0], release_mac[1], release_mac[2],
-                         release_mac[3], release_mac[4], release_mac[5]);
-            }
-            /* else, while already paired: this function's own top (any
-             * frame from the paired release is proof of contact) already
-             * covered liveness -- this reply's only remaining job is the
-             * mirroring below. */
-
-            /* A short or empty payload is treated as malformed, not
-             * partially trusted -- see RELEASE_STATE_PAYLOAD_BYTES's own
-             * comment. link_frame_decode() guarantees frame.payload is
-             * non-NULL whenever frame.payload_len > 0. */
-            if (frame.payload_len >= RELEASE_STATE_PAYLOAD_BYTES) {
-                apply_release_state(frame.payload[0]);
-            }
-        }
-#endif /* READER_LOCAL_SERVO */
 #ifdef STATION_LINK_GATEWAY
-        else if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
+        if (frame.msg_type == LINK_MSG_GATEWAY_PRESENT) {
             /* The gateway itself: taken when looking, and over a relay. Not a
              * boot-time-only event: discover_gateway() listens for five
              * seconds at boot. */
@@ -2436,57 +2445,8 @@ static void service_the_link(void)
     }
 }
 
-/* Polled once per loop pass, after service_the_link() has already drained
- * anything waiting -- so a FIRED that genuinely arrived in time is always
- * seen by pending_capture_on_fired() first and can never lose a race to
- * this check. See pending_capture.h's own comment on
- * PENDING_CAPTURE_TIMEOUT_US for where that budget comes from. */
-static void check_pending_capture_timeout(void)
-{
-    if (!pending_capture_poll_timeout(&capture, esp_timer_get_time())) {
-        return;
-    }
-    static const uint8_t detail[] = "no confirmation";
-    station_node_state_mark_fault(&node_state);
-    send_fault(STATION_FAULT_SERVO_STALLED, detail, (uint8_t)(sizeof(detail) - 1));
-    ESP_LOGW(TAG, "FIRE sent but never confirmed: reporting FAULT");
-}
-
-/* Polled once per loop pass. A release that has stopped answering must not
- * keep receiving fires into the void, and must not keep being shown as
- * armed -- docs/design.md 3.6: "a silent release makes the trap report
- * Fault rather than pretend it can still catch something."
- *
- * The actual decision is components/local_trap's own
- * local_trap_release_should_report_unreachable(), host-tested there --
- * this function only supplies the three inputs it needs. has_remote_release
- * is this file's own #ifdef READER_LOCAL_SERVO collapsed to a compile-time
- * constant: false in the single-board build, where there is no release to
- * lose in the first place, so the fault below can never fire regardless of
- * `paired` or the liveness timer -- see this task's own "a trap that works
- * while reporting a fault is as wrong as one that fails while reporting
- * health." True in the two-board build, where this reduces to exactly the
- * `paired && !peer_alive` this function always checked. */
-static void check_release_liveness(void)
-{
-#ifdef READER_LOCAL_SERVO
-    const bool has_remote_release = false;
-#else
-    const bool has_remote_release = true;
-#endif
-    bool peer_alive = peer_liveness_is_alive(&release_liveness, esp_timer_get_time());
-    if (!local_trap_release_should_report_unreachable(has_remote_release, paired, peer_alive)) {
-        return;
-    }
-    paired = false;
-    station_node_state_mark_fault(&node_state);
-    send_fault(STATION_FAULT_RELEASE_UNREACHABLE, NULL, 0);
-    ESP_LOGW(TAG, "release stopped answering: no longer paired");
-}
-
 #ifdef STATION_LINK_GATEWAY
-/* Same "ask on every pass, act on true" shape as check_release_liveness()
- * above, for the gateway instead of the release. Deliberately does NOT call
+/* Asked on every pass, acts on true. Deliberately does NOT call
  * send_fault(): there would be nowhere for that uplink to go -- the
  * gateway IS the station uplink's own transport, so losing it is exactly
  * the one condition this build cannot report to the station it is trying
@@ -2517,8 +2477,7 @@ static void check_gateway_liveness(void)
 #endif /* STATION_LINK_GATEWAY */
 
 /* Polled once per loop pass, same "ask on every pass, act on true" shape as
- * check_pending_capture_timeout() and check_release_liveness() above. This
- * is the flush trigger the tag-read loop's own reads_batch_add() calls
+ * check_gateway_liveness() above. This is the flush trigger the tag-read loop's own reads_batch_add() calls
  * cannot cover on their own: a batch holding one or two reads and then
  * silence -- no 17th read, no clock_trusted change -- would otherwise wait
  * forever for either. See components/reads_batch's own header comment for
@@ -2532,44 +2491,15 @@ static void check_reads_batch_timeout(void)
     send_reads("3s timer");
 }
 
-/* Keeps the trigger link honest about whether a release is actually there.
- * While unpaired, pings broadcast every REDISCOVER_EVERY_MS, looking for
- * anyone to pair with -- unchanged from before this fix. Once paired, pings
- * the specific release_mac every PEER_LIVENESS_KEEPALIVE_PERIOD_MS instead:
- * the "solve the problem that makes this hard" half of this fix's pairing
- * work. Without this, a healthy paired link carried no traffic at all until
- * a fire, and check_release_liveness() above would have nothing to check
- * liveness against. The reply (LINK_MSG_RELEASE_STATE) is picked up by
- * service_the_link() above, so this never blocks the loop that is reading
- * tags. */
+/* How often an unpaired trap probes for a gateway. */
 #define REDISCOVER_EVERY_MS 5000
 
-#ifndef READER_LOCAL_SERVO
-static void maybe_ping_for_release(void)
-{
-    static int64_t last_ping_us = 0;
-
-    const int64_t now = esp_timer_get_time();
-    const uint32_t period_ms = paired ? PEER_LIVENESS_KEEPALIVE_PERIOD_MS : REDISCOVER_EVERY_MS;
-    if (last_ping_us != 0 && (uint32_t)((now - last_ping_us) / 1000) < period_ms) {
-        return;
-    }
-    last_ping_us = now;
-
-    if (paired) {
-        trigger_link_send(release_mac, LINK_MSG_PING, NULL, 0);
-    } else {
-        trigger_link_send(TRIGGER_LINK_BROADCAST, LINK_MSG_PING, NULL, 0);
-    }
-}
-#endif /* READER_LOCAL_SERVO */
-
 #ifdef STATION_LINK_GATEWAY
-/* Same shape as maybe_ping_for_release() above, its own timer kept
- * completely separate (a gateway rediscovery attempt must never share a
- * cadence with, or be skipped because of, a release one -- the two links
- * are unrelated) -- GATEWAY_HELLO doubles as both the discovery probe and
- * the paired keepalive, the same way PING does for the release above. */
+/* Keeps the link to the station honest: while unpaired, a broadcast probe
+ * every REDISCOVER_EVERY_MS; once paired, a keepalive to the gateway (or
+ * relay) every PEER_LIVENESS_KEEPALIVE_PERIOD_MS. GATEWAY_HELLO doubles as
+ * both. The replies are picked up by service_the_link() above, so this never
+ * blocks the loop that is reading tags. */
 static void maybe_ping_for_gateway(void)
 {
     static int64_t last_ping_us = 0;
@@ -2592,30 +2522,7 @@ static void maybe_ping_for_gateway(void)
 }
 #endif /* STATION_LINK_GATEWAY */
 
-#ifndef READER_LOCAL_SERVO
-/* Forwards a DISARM downlink to the paired release over the trigger link --
- * see this file's header comment for why this must be real. If no release
- * is currently paired, there is nowhere to send it: this is not reported as
- * a fresh fault here, since check_release_liveness() (called every loop
- * pass) already reports STATION_FAULT_RELEASE_UNREACHABLE continuously for
- * as long as that stays true, and a second, identical uplink from this call
- * site would only be noise.
- *
- * Never called in the READER_LOCAL_SERVO build: this board's own DISARM
- * handling (dispatch_station_frame() below) calls local_trap_on_disarm()
- * against its local cycle directly instead -- there is no separate release
- * to forward anything to. */
-static void forward_disarm_to_release(void)
-{
-    if (!paired) {
-        ESP_LOGW(TAG, "DISARM downlink: no release paired, nothing to forward it to");
-        return;
-    }
-    trigger_link_send(release_mac, LINK_MSG_DISARM, NULL, 0);
-}
-#endif /* READER_LOCAL_SERVO */
 
-#ifdef READER_LOCAL_SERVO
 /* Into calibration: released first, through the same DISARM path the station
  * uses (without the maintenance flag), so whatever the arm held is let go
  * before anyone moves it. A calibrated trap drives to its saved released
@@ -2722,7 +2629,97 @@ static void handle_calibrate(const station_calibrate_t *cal, uint16_t msg_id)
     }
     send_calibration_report(msg_id, cal->action, result);
 }
-#endif /* READER_LOCAL_SERVO */
+
+/* Defined with the rest of the LEDC setup further down. */
+static void servo_write(int angle);
+
+typedef struct {
+    int64_t nvs_us; /* how long making FIRED durable took */
+    int64_t pwm_us; /* esp_timer time the release angle was written */
+} local_release_t;
+
+/* ARMED -> FIRED on this board's own servo: the steps a list fire and a
+ * manual close share, kept in one place. FIRED is made durable before the
+ * servo moves, so a brownout from the release surge reboots into re-arming
+ * instead of believing it is still armed. A non-NULL tag is held off
+ * (local_trap_tag_held_off()) until the capture is answered in the app.
+ * Does nothing and returns false unless the trap was ARMED. The caller sends
+ * CAPTURED: a manual close records itself first. */
+static bool release_locally(const uint8_t *tag, int64_t now_us, local_release_t *out)
+{
+    if (trap_cycle_on_fire(&local_cycle) != TRAP_CYCLE_FIRE_RELEASED) {
+        return false;
+    }
+    /* ARMED -> FIRED, guaranteed by RELEASED: always a real state change. */
+    if (tag != NULL) {
+        memcpy(last_fired_tag, tag, RFID_TAG_BYTES);
+        have_last_fired_tag = true;
+        last_fired_us = now_us;
+    }
+    released_at_us = now_us;
+    const int64_t nvs_start_us = esp_timer_get_time();
+    persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
+    const int64_t nvs_end_us = esp_timer_get_time();
+    servo_write(trap_cycle_angle(&local_cycle));
+    out->pwm_us = esp_timer_get_time();
+    out->nvs_us = nvs_end_us - nvs_start_us;
+    local_trap_report_own_state(trap_cycle_state(&local_cycle), &node_state);
+    return true;
+}
+
+/* CLOSE_NOW (0x8B, messages.md, 2026-12-07): the operator closes the trap
+ * from the app, paused or not -- capture mode only gates list fires. Once per
+ * close_id: a resend of the last one only repeats its CAPTURED, so a lost
+ * answer never costs a second release on a trap that has re-armed since.
+ * Refused with FAULT CLOSE_NOT_ARMED, nothing moved, unless ARMED. */
+static void handle_close_now(uint16_t close_id)
+{
+    if (close_id == last_close.close_id) {
+        send_captured_at(last_close.tag, last_close.epoch, STATION_CAUSE_MANUAL);
+        ESP_LOGI(TAG, "CLOSE_NOW %u again: answered, not closed twice", (unsigned)close_id);
+        return;
+    }
+
+    const char *refusal = NULL;
+    if (calibrating) {
+        refusal = "en calibracion";
+    } else if (!trap_calibrated) {
+        refusal = "sin calibrar";
+    } else if (trap_cycle_state(&local_cycle) == TRAP_CYCLE_ARMING) {
+        refusal = "armando";
+    } else if (trap_cycle_state(&local_cycle) != TRAP_CYCLE_ARMED) {
+        refusal = maintenance_disarmed ? "en mantenimiento" : "ya estaba suelta";
+    }
+    if (refusal != NULL) {
+        send_fault(STATION_FAULT_CLOSE_NOT_ARMED, (const uint8_t *)refusal, (uint8_t)strlen(refusal));
+        ESP_LOGW(TAG, "CLOSE_NOW %u refused: %s", (unsigned)close_id, refusal);
+        return;
+    }
+
+    const int64_t now_us = esp_timer_get_time();
+    const bool recent_tag = have_last_read && now_us - last_read_us <= MANUAL_CLOSE_TAG_WINDOW_US;
+    local_release_t rel;
+    if (!release_locally(recent_tag ? last_read_tag : NULL, now_us, &rel)) {
+        return; /* cannot happen: ARMED was checked just above */
+    }
+
+    uint32_t epoch = 0;
+    (void)current_epoch(&epoch);
+    last_close.close_id = close_id;
+    if (recent_tag) {
+        memcpy(last_close.tag, last_read_tag, RFID_TAG_BYTES);
+    } else {
+        memset(last_close.tag, 0, RFID_TAG_BYTES);
+    }
+    last_close.epoch = epoch;
+    /* Recorded before the answer goes out: a reboot between the two must
+     * still recognise the station's resend. */
+    persist_last_close();
+    send_captured_at(last_close.tag, epoch, STATION_CAUSE_MANUAL);
+    ESP_LOGI(TAG, "CLOSE_NOW %u: closed by the operator, %s (NVS %" PRId64 " us)",
+             (unsigned)close_id, recent_tag ? "with the last tag read" : "no tag read just before",
+             rel.nvs_us);
+}
 
 /* ARM/DISARM/SET_TARGETS/TIME_SYNC/ACK are the downlink types this slice
  * understands; everything else is dropped silently, as scoped. ACK is
@@ -2758,17 +2755,15 @@ static void dispatch_station_frame(const link_frame_t *frame)
              * only because the station still sends it; nothing here reads
              * it. */
             (void)arm;
-#ifdef READER_LOCAL_SERVO
             /* This board's own servo IS the mechanism now: ARM starts the
              * same sweep a person's button press at the trap used to --
              * see this file's own header comment and
              * components/local_trap's for why local_trap_on_arm() (which
              * calls trap_cycle_on_arm_press(), UNGUARDED, allowing a re-arm
              * from FIRED) is the right door here, not
-             * station_node_state_arm() (GUARDED, refuses while FIRED --
-             * exactly right for the two-board build below, exactly wrong
-             * here: that guard exists to require a person at the trap, and
-             * here the "person" is this call itself). Always obeyed: there is
+             * station_node_state_arm() (GUARDED, refuses while FIRED: that
+             * guard exists to require a person at the trap, and here the
+             * "person" is this call itself). Always obeyed: there is
              * no acceptance verdict left to switch on. */
             if (calibrating) {
                 /* Same refusal code as below: the station cancels the ARM. */
@@ -2790,29 +2785,9 @@ static void dispatch_station_frame(const link_frame_t *frame)
                 ESP_LOGI(TAG, "ARM downlink: starting the sweep (cycle state now %d)",
                          (int)trap_cycle_state(&local_cycle));
             }
-#else
-            /* ARM can no longer arm anything: see this file's own
-             * header comment -- the servo only winds because a person
-             * places the cord and presses the button on device 2, and
-             * no downlink can stand in for that. Silently dropping the
-             * command was rejected: the operator's ARM would then sit
-             * "pending" on the station's page forever, with nothing
-             * ever explaining why -- the same stale, unexplained state
-             * docs/pending.md already names as this project's worst
-             * failure shape. FAULT is the only uplink this slice
-             * implements that reaches the operator at all, so it is
-             * reused here -- not because a device is broken, but
-             * because it is the one channel honest enough to say "this
-             * did not happen, and here is why" instead of leaving the
-             * page silent. See STATION_FAULT_ARM_REQUIRES_PRESENCE's
-             * own comment for the tradeoff this makes. */
-            send_fault(STATION_FAULT_ARM_REQUIRES_PRESENCE, NULL, 0);
-            ESP_LOGW(TAG, "ARM downlink rejected: arming needs a person at the trap");
-#endif /* READER_LOCAL_SERVO */
         }
     } else if (frame->msg_type == STATION_MSG_DISARM) {
         if (station_decode_disarm(frame->payload, frame->payload_len)) {
-#ifdef READER_LOCAL_SERVO
             /* Releases locally, without recording a capture -- same
              * physical motion FIRE uses, reported as IDLE never FIRED (see
              * trap_cycle_on_disarm()'s own doc comment). local_trap_sync_
@@ -2825,13 +2800,6 @@ static void dispatch_station_frame(const link_frame_t *frame)
             if (result == TRAP_CYCLE_DISARM_RELEASED) {
                 ESP_LOGI(TAG, "DISARM: released locally, no capture recorded");
             }
-#else
-            /* DISARM forwards to the release: only it can command the
-             * servo, and this node no longer keeps an armed bit of its
-             * own to fake standing down with -- see this file's own
-             * header comment. */
-            forward_disarm_to_release();
-#endif /* READER_LOCAL_SERVO */
         }
     } else if (frame->msg_type == STATION_MSG_SET_TARGETS) {
         station_set_targets_t part;
@@ -2902,20 +2870,43 @@ static void dispatch_station_frame(const link_frame_t *frame)
          * last tag is free to fire again. Only memory changes here, so the
          * station's second copy of the frame is harmless. */
         if (station_decode_resolve_capture(frame->payload, frame->payload_len)) {
-#ifdef READER_LOCAL_SERVO
             if (have_last_fired_tag) {
                 have_last_fired_tag = false;
                 ESP_LOGI(TAG, "capture answered in the app: the last tag can fire the trap again");
             }
-#endif
         }
     } else if (frame->msg_type == STATION_MSG_CALIBRATE) {
         /* Only the single-board trap has a latch of its own to calibrate. */
         station_calibrate_t cal;
         if (station_decode_calibrate(frame->payload, frame->payload_len, &cal)) {
-#ifdef READER_LOCAL_SERVO
             handle_calibrate(&cal, frame->msg_id);
-#endif
+        }
+    } else if (frame->msg_type == STATION_MSG_SET_CAPTURE) {
+        /* Capture mode (components/capture_mode): stays armed either way;
+         * only list fires are switched. Answered by the next HEARTBEAT, sent
+         * at once rather than up to STATION_HEARTBEAT_PERIOD_MS later. */
+        station_set_capture_t sc;
+        if (station_decode_set_capture(frame->payload, frame->payload_len, &sc)) {
+            uint32_t epoch = 0;
+            const bool trusted = current_epoch(&epoch);
+            const capture_mode_result_t r = capture_mode_apply(
+                &capture_mode, sc.capture, sc.pause_at_utc_min, trusted, epoch);
+            if (r == CAPTURE_MODE_CHANGED) {
+                persist_capture_mode();
+            }
+            if (r == CAPTURE_MODE_INVALID) {
+                ESP_LOGW(TAG, "SET_CAPTURE refused: capture %u, pause at %u", (unsigned)sc.capture,
+                         (unsigned)sc.pause_at_utc_min);
+            } else {
+                ESP_LOGI(TAG, "SET_CAPTURE: capture %s, automatic pause at %u UTC min",
+                         capture_mode.capturing ? "on" : "paused", (unsigned)capture_mode.pause_at_min);
+            }
+            last_heartbeat_us = 0;
+        }
+    } else if (frame->msg_type == STATION_MSG_CLOSE_NOW) {
+        station_close_now_t close_now;
+        if (station_decode_close_now(frame->payload, frame->payload_len, &close_now)) {
+            handle_close_now(close_now.close_id);
         }
     } else if (frame->msg_type == STATION_MSG_TIME_SYNC) {
         station_time_sync_t sync;
@@ -3020,9 +3011,8 @@ static void service_station_link(void)
 
 /* Onboard LED on most ESP32 DevKit v1 boards. Confirmed free before use: not
  * READER_RX_GPIO (14 in the real build), not READER_LED_GPIO (4), not
- * READER_POWER_GPIO (25), not one of UART0's pins (the station link), and
- * wiring.md itself only reserves GPIO2 for the release board's status LED --
- * it lists nothing on the reader's own pinout. Overridable from the build the
+ * READER_POWER_GPIO (25), and not one of UART0's pins (the station link).
+ * Overridable from the build the
  * same way READER_RX_GPIO is. */
 #ifndef STATUS_LED_GPIO
 #define STATUS_LED_GPIO    2
@@ -3119,12 +3109,9 @@ static void probe_rx_line(void)
  *
  * Measured on the bench 2026-09-26: the station showed `armed`, the command
  * was confirmed by the node's own heartbeat, and the arm never moved. The
- * same board had driven the servo correctly minutes earlier under
- * apps/release/main.c, which runs no scan. */
+ * same board had driven the servo correctly minutes earlier under a build
+ * that runs no scan. */
 static const int SCAN_PINS[] = {4, 5, 13, 14, 16, 17, 18, 19, 21, 22, 23,
-#ifndef READER_LOCAL_SERVO
-                                26,
-#endif
                                 27, 32, 33};
 
 /* Finds the wire. A serial transmitter holds its line HIGH when idle and drags
@@ -3136,12 +3123,10 @@ static void scan_for_the_transmitter(void)
 
     for (size_t i = 0; i < sizeof(SCAN_PINS) / sizeof(SCAN_PINS[0]); i++) {
         int pin = SCAN_PINS[i];
-#ifdef READER_LOCAL_SERVO
         /* gpio_config() would take the pin back from LEDC: see SCAN_PINS. */
         if (pin == SERVO_GPIO) {
             continue;
         }
-#endif
         gpio_config_t io = {
             .pin_bit_mask = 1ULL << pin,
             .mode = GPIO_MODE_INPUT,
@@ -3280,75 +3265,39 @@ static void status_led_gpio_init(void)
 }
 
 /* One decision, one write, once per loop pass -- no task, no timer. The mode
- * is derived fresh from `paired` every call, rather than cached and updated
- * on transition, because `paired` already is the state; recomputing from it
- * can never drift out of sync with what the rest of this file believes,
- * which a separately-tracked "current mode" variable could.
- * status_led_is_on() (components/status_led) does the actual blink-pattern
- * arithmetic; this is only the GPIO write.
- *
- * This board's LED used to also mirror node_state (ARMED/FIRED, with FAULT
- * falling back to plain IDLE) -- three readings squeezed out of a board that
- * has no armed state of its own and was only ever reporting somebody else's.
- * That mirroring is exactly what made "solid" ambiguous across the two
- * boards (see status_led.h's own doc comment on STATUS_LED_ARMED for the
- * full argument): a person glancing at this LED could not tell, without
- * already knowing this board, whether solid meant "the reader thinks the
- * trap is armed" or "the release itself is armed" -- the same physical
- * light standing in for a fact only the release can actually vouch for.
- *
- * This LED now reports exactly one fact this board can vouch for on its
- * own: whether its paired release is answering. Everything the old mirror
- * used to show -- armed, fired, fault -- is either visible on the release's
- * own LED (which owns those facts and sits at the same trap) or on the
- * station page (this fix's own HEARTBEAT/CAPTURED/FAULT uplink). The two
- * boards are read together, at the same trap, so a solid reader LED next to
- * a solid release LED reads as one composite answer -- "the link is up, and
- * the net is armed" -- rather than as one ambiguous universal fact. */
+ * is derived fresh every call from the trap's own cycle and whether its link
+ * to the station is up, rather than cached and updated on transition, so it
+ * can never drift out of sync with what the rest of this file believes.
+ * The composition rule is components/local_trap (local_trap_led_mode(),
+ * host-tested); status_led_is_on() (components/status_led) does the
+ * blink-pattern arithmetic; this is only the GPIO write. Reading a pairing
+ * flag that the build never set once left the LED blinking "unpaired"
+ * forever on a working trap (bench, 2026-09-27). */
 static void update_status_led(void)
 {
-#ifdef READER_LOCAL_SERVO
-    /* One board, one LED, two facts to carry -- the split above assumes a
-     * release board with an LED of its own, and there isn't one. Reading
-     * `paired` here was a real bug: discover_release() is compiled out of
-     * this build, so that flag can never become true and the LED blinked
-     * "unpaired" forever on a trap that was working (bench, 2026-09-27).
-     * The composition rule lives in components/local_trap, host-tested. */
-    status_led_mode_t mode = local_trap_led_mode(trap_cycle_state(&local_cycle),
-                                                 gateway_paired);
+#ifdef STATION_LINK_GATEWAY
+    const bool linked = gateway_paired;
 #else
-    /* Honest now, not just once: `paired` is cleared by
-     * check_release_liveness() the moment the release stops answering, not
-     * only ever set -- see peer_liveness.h and this fix's report. */
-    status_led_mode_t mode = paired ? STATUS_LED_CONNECTED : STATUS_LED_UNPAIRED;
+    const bool linked = true; /* UART0: the cable is the link */
 #endif
+    status_led_mode_t mode = local_trap_led_mode(trap_cycle_state(&local_cycle), linked);
 
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     gpio_set_level(STATUS_LED_GPIO, status_led_is_on(mode, now_ms) ? 1 : 0);
 }
 
-#ifdef READER_LOCAL_SERVO
-/* One ESP32 is now the whole trap: the servo signal was physically rewired
- * from the release board's own PWM pin onto THIS board's GPIO26, so this
- * board owns components/trap_cycle directly and ticks/sweeps/reports it
- * itself -- see this file's own header comment for the full architecture
- * change this build adds, and components/local_trap's for the three
- * decisions ("ARM must be accepted while FIRED", "must not report armed
- * before the wall", "must not fault for a release that no longer exists")
- * that had to be pulled out of this file to be host-tested at all.
+/* This board's own servo: it owns components/trap_cycle directly and
+ * ticks, sweeps and reports it itself -- see this file's own header comment,
+ * and components/local_trap's for the decisions ("ARM must be accepted
+ * while FIRED", "must not report armed before the wall") that had to be
+ * pulled out of this file to be host-tested at all.
  *
- * GPIO26 matches apps/release/main.c's own SERVO_GPIO -- the same pin
- * number on a physically distinct board is not a collision, the same
- * reasoning apps/release/main.c's own ARM_BUTTON_GPIO comment already gives
- * for GPIO33 (SD_CS_GPIO here, ARM_BUTTON_GPIO there -- two ESP32s that
- * "share no wire at all" per docs/design.md). This board's other pins are
- * RTC_SDA/SCL_GPIO (21/22), SD_SCK/MISO/MOSI/CS (18/19/23/33),
- * READER_RX_GPIO (14 or 27), READER_POWER_GPIO (25), READER_LED_GPIO (4)
- * and STATUS_LED_GPIO (2) -- GPIO26 is free.
+ * SERVO_GPIO is 26 on the DevKit build ([env:trap]) and 13 on the trap PCB
+ * ([env:trap_pcb], from hardware/pcb-nodo/gen_sch.py), passed by
+ * platformio.ini like every other pin.
  *
- * angle_to_pulse_us()/servo_write()/the LEDC setup are the same formulas
- * apps/release/main.c already had, proven once in components/servo_pwm
- * (host-tested) rather than carried here as a second, unverified copy. */
+ * The pulse arithmetic is components/servo_pwm (host-tested); this is only
+ * the LEDC setup and the writes. */
 #define SERVO_FREQ_HZ       50
 #define SERVO_PERIOD_US     (1000000 / SERVO_FREQ_HZ)
 #define SERVO_MIN_US        500
@@ -3401,16 +3350,12 @@ static void servo_init(void)
     };
     ESP_ERROR_CHECK(ledc_channel_config(&channel));
 
-    /* Parks at rest immediately -- the same reason apps/release/main.c's
-     * own servo_init() does this before anything else can run: a reboot
-     * mid-arm must not leave the PWM signal at whatever duty the LEDC
-     * peripheral happens to reset to. See docs/pending.md's own "a release
-     * board that reboots while armed frees the animal in silence" -- this
-     * is that same physical fact, now on this board, unchanged by moving
-     * the servo here (trap_cycle_init() still always yields IDLE at rest,
-     * "regardless of whatever was in memory before"). Not fixed by this
-     * change, and not worsened by it either -- see this file's own header
-     * comment on why a mechanical latch, not firmware, is the real fix.
+    /* Parks immediately, before anything else can run: a reboot mid-arm
+     * must not leave the PWM signal at whatever duty the LEDC peripheral
+     * happens to reset to. See docs/pending.md's own "a trap that reboots
+     * while armed frees the animal in silence" -- trap_cycle_init() still
+     * always yields IDLE at rest, "regardless of whatever was in memory
+     * before"; the trap state restored from NVS is what keeps it armed.
      *
      * The park goes to the restored angle, not to rest: rest IS the release
      * position, so parking there would fire a trap restored as ARMED.
@@ -3419,7 +3364,6 @@ static void servo_init(void)
         servo_write(trap_cycle_angle(&local_cycle));
     }
 }
-#endif /* READER_LOCAL_SERVO */
 
 #ifdef READER_HUNT
 /* Bring-up only, and it never returns: find which pin the module's TXD is
@@ -3526,7 +3470,7 @@ static void handle_tag(const tag_read_t *read)
     reads_today++;
     /* Cheap (esp_timer arithmetic, no I2C) -- see current_epoch()'s
      * own comment for why this is safe on the tag -> fire path
-     * that ask_the_release_to_fire() below is about to run.
+     * that the fire decision below is about to run.
      * last_read_epoch itself is left untouched while the clock
      * is unset, which is exactly the desired "still honestly 0,
      * or still whatever the last trustworthy read was" for
@@ -3541,6 +3485,9 @@ static void handle_tag(const tag_read_t *read)
     if (read_epoch_trustworthy) {
         last_read_epoch = read_epoch;
     }
+    memcpy(last_read_tag, tag, RFID_TAG_BYTES);
+    last_read_us = read->seen_us;
+    have_last_read = true;
 
     /* The gate this whole protocol slice exists for: a disarmed
      * trap that reads a target tag does not fire.
@@ -3551,19 +3498,21 @@ static void handle_tag(const tag_read_t *read)
      * so this exact decision is host-tested, including against
      * the station link this file now also carries -- see that
      * function's own header comment. */
-    if (station_should_attempt_fire(&node_state, target_list_contains(&targets, tag))) {
-#ifdef READER_LOCAL_SERVO
+    const bool list_fire = station_should_attempt_fire(&node_state, target_list_contains(&targets, tag));
+    if (list_fire && !capture_mode_is_capturing(&capture_mode)) {
+        /* Paused (components/capture_mode): armed, on the list, and left
+         * alone. The read is still logged and reported below. */
+        ESP_LOGI(TAG, "not firing: capture is paused, the trap stays armed");
+    } else if (list_fire) {
         /* No ESP-NOW round trip: this board's own servo is
          * GPIO26, so trap_cycle_on_fire() against the LOCAL
          * cycle either releases the mechanism synchronously,
          * in this same pass, or (mid-ARMING, already FIRED --
          * see trap_cycle_on_fire()'s own guard) does nothing,
          * both known immediately, with nothing to await and
-         * nothing that can time out. This is what makes
-         * pending_capture unnecessary here: trap_cycle's own
-         * ARMED-only gate already refuses a second fire while
-         * FIRED, which is a stronger, physically-true guard
-         * than a timer ever was. */
+         * nothing that can time out. trap_cycle's own
+         * ARMED-only gate refuses a second fire while FIRED,
+         * a physically-true guard no timer could match. */
         const int64_t fire_now_us = esp_timer_get_time();
         if (local_trap_tag_held_off(have_last_fired_tag, last_fired_tag, tag,
                                     RFID_TAG_BYTES,
@@ -3572,42 +3521,18 @@ static void handle_tag(const tag_read_t *read)
             ESP_LOGI(TAG, "not firing: same tag as the last release %" PRId64 " s ago (held until the capture is answered in the app, or %u min)",
                      (fire_now_us - last_fired_us) / 1000000,
                      (unsigned)(LOCAL_TRAP_SAME_TAG_HOLDOFF_MS / 60000u));
-        } else if (trap_cycle_on_fire(&local_cycle) == TRAP_CYCLE_FIRE_RELEASED) {
-            /* ARMED -> FIRED, guaranteed by RELEASED: always a
-             * real state change, so no before/after guard is
-             * needed here, unlike the tick above. */
-            memcpy(last_fired_tag, tag, RFID_TAG_BYTES);
-            have_last_fired_tag = true;
-            last_fired_us = fire_now_us;
-            released_at_us = fire_now_us;
-            /* FIRED is made durable before the servo moves, so a
-             * brownout from the release surge reboots into
-             * re-arming instead of believing it is still armed. */
-            const int64_t nvs_start_us = esp_timer_get_time();
-            persist_trap_state(trap_cycle_state(&local_cycle), trap_cycle_angle(&local_cycle));
-            const int64_t nvs_end_us = esp_timer_get_time();
-            servo_write(trap_cycle_angle(&local_cycle));
-            const int64_t pwm_us = esp_timer_get_time();
-            local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
-            send_captured(tag);
-            /* frame->PWM is this firmware's whole share. The
-             * servo then sees the new pulse width within one
-             * 20 ms PWM period, plus its own travel. */
-            ESP_LOGI(TAG, "FIRED locally: frame->PWM %" PRId64 " us (NVS %" PRId64 " us), LED->frame %" PRId32 " ms%s",
-                     pwm_us - tag_seen_us, nvs_end_us - nvs_start_us, led_to_frame_ms,
-                     led_to_frame_ms < 0 ? " (no LED pulse seen)" : "");
+        } else {
+            local_release_t rel;
+            if (release_locally(tag, fire_now_us, &rel)) {
+                send_captured(tag, STATION_CAUSE_TARGET_LIST);
+                /* frame->PWM is this firmware's whole share. The
+                 * servo then sees the new pulse width within one
+                 * 20 ms PWM period, plus its own travel. */
+                ESP_LOGI(TAG, "FIRED locally: frame->PWM %" PRId64 " us (NVS %" PRId64 " us), LED->frame %" PRId32 " ms%s",
+                         rel.pwm_us - tag_seen_us, rel.nvs_us, led_to_frame_ms,
+                         led_to_frame_ms < 0 ? " (no LED pulse seen)" : "");
+            }
         }
-#else
-        /* FIRE is sent here, at most -- never a CAPTURED. Whether
-         * this genuinely becomes a capture, a FAULT, or nothing
-         * (unpaired, still in cooldown, or a fire already
-         * AWAITING) is decided later, the moment -- or if -- the
-         * release actually confirms it. See
-         * ask_the_release_to_fire()'s own comment for why
-         * reporting a capture right here, on send alone, was the
-         * bug this fix closes. */
-        ask_the_release_to_fire(tag);
-#endif /* READER_LOCAL_SERVO */
     }
 
     /* Always last for this read, strictly after the fire
@@ -3776,18 +3701,14 @@ void reader_main(void)
     station_node_state_init(&node_state);
     hello_announce_init(&hello);
     target_list_init(&targets);
-    pending_capture_init(&capture);
-    peer_liveness_init(&release_liveness);
 #ifdef STATION_LINK_GATEWAY
     peer_liveness_init(&gateway_liveness);
 #endif
     reads_batch_init(&reads_batch);
-#ifdef READER_LOCAL_SERVO
     /* This board's own arm/fire cycle, and the servo that sweeps it -- parked
      * at whatever angle restore_trap_state_from_nvs() decides the instant
-     * servo_init() runs, the same "commit the PWM signal before anything
-     * else can run" ordering apps/release/main.c's own servo_init() uses,
-     * for the same reason. NVS must be readable before that park, which is
+     * servo_init() runs, "commit the PWM signal before anything else can
+     * run". NVS must be readable before that park, which is
      * why nvs_flash_init_for_trap_restore() runs here rather than waiting
      * for trigger_link_init() further down -- see that function's own
      * comment. */
@@ -3795,7 +3716,6 @@ void reader_main(void)
     load_trap_calibration();
     restore_trap_state_from_nvs();
     servo_init();
-#endif
 #ifdef READER_START_ARMED
     /* Bring-up only: the fire path is gated on `armed`, and in a build with no
      * station link nothing can send ARM -- so without this the servo can never
@@ -3852,11 +3772,10 @@ void reader_main(void)
      * earlier would read from a partition that may not have been brought
      * up yet. restore_or_init_boot_count() shares that same requirement,
      * for the same reason. */
+    targets_storage_init();
     restore_targets_from_nvs();
+    restore_capture_mode();
     restore_or_init_boot_count();
-#ifndef READER_LOCAL_SERVO
-    discover_release();
-#endif
 #ifdef STATION_LINK_GATEWAY
     discover_gateway();
 #endif
@@ -3878,29 +3797,36 @@ void reader_main(void)
     for (;;) {
         update_status_led();
         service_the_link();
-        /* Both polled right after service_the_link(), never before: a
-         * confirmation or a keepalive reply that already arrived this pass
-         * must always be seen first, so neither check below can lose a race
-         * it should have won. See each function's own doc comment. */
-        check_pending_capture_timeout();
-        check_release_liveness();
+        /* Right after service_the_link(), never before: a keepalive reply
+         * that already arrived this pass must always be seen first. */
 #ifdef STATION_LINK_GATEWAY
         check_gateway_liveness();
 #endif
-        /* No ordering requirement against the two checks above -- this is
-         * the station uplink's own timer, independent of the trigger link
-         * both of them watch. */
+        /* The station uplink's own timer, independent of the link check
+         * above. */
         check_reads_batch_timeout();
+        /* One frame of a TARGETS answer per TARGETS_REPLY_GAP_MS, if one is
+         * going out -- see send_targets_reply()'s own comment. */
+        service_targets_reply();
         if (sd_fault_pending) {
             sd_fault_pending = false;
             send_fault(STATION_FAULT_SD_FAILURE, NULL, 0);
         }
-#ifndef READER_LOCAL_SERVO
-        maybe_ping_for_release();
-#endif
 #ifdef STATION_LINK_GATEWAY
         maybe_ping_for_gateway();
 #endif
+        {
+            /* The automatic daily pause (components/capture_mode), on the
+             * trap's own trusted clock so it holds with the station off.
+             * current_epoch() is esp_timer arithmetic, no I2C. */
+            uint32_t now_epoch = 0;
+            const bool trusted = current_epoch(&now_epoch);
+            if (capture_mode_tick(&capture_mode, trusted, now_epoch)) {
+                persist_capture_mode();
+                last_heartbeat_us = 0; /* report it now */
+                ESP_LOGI(TAG, "capture: paused on schedule, the trap stays armed");
+            }
+        }
 #ifndef READER_DIAG
         service_station_link();
         /* HELLO before anything periodic: docs/pending.md's whole fix
@@ -3923,12 +3849,8 @@ void reader_main(void)
 #endif
         }
 #endif
-#ifdef READER_LOCAL_SERVO
         /* This board's own arm/fire cycle: ticked, swept and reported once
-         * per loop pass -- the same "recompute fresh, cannot drift" shape
-         * apps/release/main.c's own main loop already uses for the same
-         * three calls, just against a LOCAL cycle instead of one whose
-         * state arrives over the trigger link. Placed last, right before
+         * per loop pass, recomputed fresh so it cannot drift. Placed last, right before
          * the UART read below and after service_station_link() above: an
          * ARM/DISARM decoded THIS pass (dispatch_station_frame(), reached
          * through service_station_link() just above) is applied to
@@ -4043,8 +3965,7 @@ void reader_main(void)
             }
         }
 
-        local_trap_sync_node_state(trap_cycle_state(&local_cycle), &node_state);
-#endif
+        local_trap_report_own_state(trap_cycle_state(&local_cycle), &node_state);
 
         /* Tags come from reader_task. Waiting here, never on the UART, is what
          * keeps a slow pass from losing a read: they queue up meanwhile. */

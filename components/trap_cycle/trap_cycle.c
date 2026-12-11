@@ -41,9 +41,8 @@ int trap_cycle_released_angle(void)
  * arm actually reached the wall" for the fix this stands in for. This
  * function is the single seam that fix lands in: a limit switch, once
  * wired, replaces the angle comparison below with a caller-resolved
- * reading, the same way button_debounce.h already keeps GPIO reads out of
- * its own component and lets the caller hand it an already-resolved
- * boolean instead. */
+ * reading, keeping GPIO reads out of this component: the caller hands it
+ * an already-resolved boolean instead. */
 static int wall_reached(int angle)
 {
     /* "At or past the armed angle", in whichever direction this build sweeps.

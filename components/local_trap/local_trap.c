@@ -13,11 +13,10 @@ trap_cycle_disarm_result_t local_trap_on_disarm(trap_cycle_t *cycle)
     return trap_cycle_on_disarm(cycle);
 }
 
-/* Identical to apps/reader/main.c's own apply_release_state(), which called
- * this same mapping against a wire byte from a separate release board -- see
- * that function's own (still accurate) doc comment for the full argument on
- * why ARMED/FIRED use the unconditional mark_*() report and IDLE/ARMING use
- * the guarded disarm(). Reused verbatim here against the LOCAL cycle. */
+/* ARMED/FIRED use the unconditional mark_*() report (a live fact about the
+ * mechanism) and IDLE/ARMING the guarded disarm(), so a sweep in progress is
+ * never reported as ARMED and cannot clobber a FIRED or FAULT already
+ * latched -- see station_node_state_mark_armed()'s own doc comment. */
 void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state)
 {
     switch (cycle_state) {
@@ -35,10 +34,31 @@ void local_trap_sync_node_state(trap_cycle_state_t cycle_state, station_node_sta
     }
 }
 
-bool local_trap_release_should_report_unreachable(bool has_remote_release, bool paired,
-                                                    bool peer_alive)
+void local_trap_report_own_state(trap_cycle_state_t cycle_state, station_node_state_t *node_state)
 {
-    return has_remote_release && paired && !peer_alive;
+    if (cycle_state == TRAP_CYCLE_IDLE) {
+        /* reset() clears FIRED/FAULT, disarm() clears ARMED: IDLE from any. */
+        station_node_state_reset(node_state);
+        station_node_state_disarm(node_state);
+        return;
+    }
+    local_trap_sync_node_state(cycle_state, node_state);
+}
+
+uint8_t local_trap_activity_flags(trap_cycle_state_t cycle_state, bool self_arm_scheduled,
+                                  bool calibrating, bool maintenance)
+{
+    if (calibrating) {
+        return STATION_HEARTBEAT_FLAG_CALIBRATING;
+    }
+    if (cycle_state == TRAP_CYCLE_ARMING ||
+        (cycle_state == TRAP_CYCLE_IDLE && self_arm_scheduled)) {
+        return STATION_HEARTBEAT_FLAG_ARMING;
+    }
+    if (cycle_state == TRAP_CYCLE_IDLE && maintenance) {
+        return STATION_HEARTBEAT_FLAG_MAINTENANCE;
+    }
+    return 0;
 }
 
 /* [0, 180]: the servo's own valid range (servo_pwm.h's own "clamps angle to

@@ -1,4 +1,4 @@
-/* The raw per-read record device 1 keeps on its own SD card.
+/* The raw per-read record the trap keeps on its own SD card.
  *
  * docs/design.md 3.3: "the radio carries events, never raw readings ... the
  * raw record stays on the SD card, which remains the source of truth." Every

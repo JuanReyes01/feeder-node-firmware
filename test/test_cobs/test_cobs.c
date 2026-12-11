@@ -292,7 +292,7 @@ static size_t append_wire(uint8_t *dst, size_t dst_cap, size_t dst_len,
 static void test_stream_round_trips_a_single_frame(void)
 {
     const link_frame_t f = {
-        .msg_type = LINK_MSG_PING, .node_id = 0x1234, .msg_id = 0xBEEF,
+        .msg_type = LINK_MSG_GATEWAY_HELLO, .node_id = 0x1234, .msg_id = 0xBEEF,
         .flags = 0, .hops = 0, .payload_len = 2, .payload = (const uint8_t *)"hi",
     };
     uint8_t raw[LINK_FRAME_MAX];
@@ -314,8 +314,8 @@ static void test_stream_round_trips_a_single_frame(void)
 
 static void test_stream_decodes_two_frames_delivered_in_one_chunk(void)
 {
-    const link_frame_t fa = {.msg_type = LINK_MSG_FIRE, .payload_len = 0};
-    const link_frame_t fb = {.msg_type = LINK_MSG_FIRED, .payload_len = 0};
+    const link_frame_t fa = {.msg_type = LINK_MSG_STATION_UPLINK, .payload_len = 0};
+    const link_frame_t fb = {.msg_type = LINK_MSG_STATION_DOWNLINK, .payload_len = 0};
     uint8_t raw_a[LINK_FRAME_MAX], raw_b[LINK_FRAME_MAX];
     size_t len_a = link_frame_encode(&fa, raw_a);
     size_t len_b = link_frame_encode(&fb, raw_b);
@@ -339,7 +339,7 @@ static void test_stream_resyncs_after_a_corrupted_block(void)
 {
     const uint8_t corrupted[] = {0xFA, 0x01, 0x02, 0x03}; /* guaranteed decode failure */
     const link_frame_t good_f = {
-        .msg_type = LINK_MSG_PING, .payload_len = 10,
+        .msg_type = LINK_MSG_GATEWAY_HELLO, .payload_len = 10,
         .payload = (const uint8_t *)"still fine",
     };
     uint8_t good[LINK_FRAME_MAX];
@@ -389,7 +389,7 @@ static void test_stream_drops_an_oversize_run_without_unbounded_buffering_then_r
     TEST_ASSERT_FALSE(cobs_stream_feed(&stream, COBS_DELIMITER, tmp, sizeof(tmp), &frame_len));
 
     const link_frame_t recovered_f = {
-        .msg_type = LINK_MSG_PING, .payload_len = 9,
+        .msg_type = LINK_MSG_GATEWAY_HELLO, .payload_len = 9,
         .payload = (const uint8_t *)"recovered",
     };
     uint8_t recovered[LINK_FRAME_MAX];

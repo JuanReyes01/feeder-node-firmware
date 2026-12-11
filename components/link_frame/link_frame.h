@@ -24,54 +24,21 @@
 #define LINK_PAYLOAD_MAX    200
 #define LINK_FRAME_MAX      (LINK_HEADER_BYTES + LINK_PAYLOAD_MAX)
 
-/* Trigger link, device 1 <-> device 2. */
-#define LINK_MSG_FIRE           0xA0
-#define LINK_MSG_FIRED          0xA1
-#define LINK_MSG_FIRE_FAILED    0xA2
-#define LINK_MSG_PING           0xA3
-#define LINK_MSG_RELEASE_STATE  0xA4
-
-/* 1 -> 2, no payload: forwards the station's DISARM downlink so the release
- * can actually stand the mechanism down -- see apps/reader/main.c's own
- * header comment for why DISARM must be real, not a local flag flip, now
- * that the release owns "armed". Releases the same way a FIRE does
- * (components/trap_cycle's trap_cycle_on_disarm()) but reports IDLE, never
- * FIRED, so it can never be read as a capture that did not happen.
+/* 0xA0-0xA5 were the trigger link between a reader and a separate release
+ * board (FIRE, FIRED, FIRE_FAILED, PING, RELEASE_STATE, DISARM), retired with
+ * the release board in December 2026: the trap's servo is its own pin now
+ * (apps/reader/main.c). The numbers stay unused.
  *
- * NOT YET in docs/protocol/messages.md's own trigger-link catalogue (0xA0-
- * 0xA4 there): that document was read-only for the change that added this
- * message. It only ever crosses this repo's own two boards -- the station
- * never sees it -- so nothing on the Python side needs to agree with this
- * value, but messages.md's own table should still gain this row before a
- * field build ships. */
-#define LINK_MSG_DISARM         0xA5
-
-/* The gateway link: a third role on the same channel as the trigger link
- * above (a STATION_LINK_GATEWAY reader, and apps/gateway/main.c), added for
- * the bench transport docs/protocol/messages.md's own two-link table
- * already names -- "ESP-NOW on the bench, LoRa in the field" -- so no board
- * needs to associate with a Wi-Fi access point at all. See
- * apps/gateway/main.c's own header comment for the full shape and
- * gateway_route.h for the node_id -> MAC table this link exists to feed.
+ * The gateway link (a trap, apps/gateway/main.c, and traps relaying for one
+ * another) rides ESP-NOW on one channel, so no board needs to associate with
+ * a Wi-Fi access point at all. See apps/gateway/main.c's own header comment
+ * for the full shape and gateway_route.h for the node_id -> MAC table this
+ * link exists to feed. A message type an app does not recognise is silently
+ * not its to answer.
  *
- * Four values, not two, and the split is the whole safety argument: a
- * gateway must never be mistaken for a release, and a release must never
- * be mistaken for a gateway -- a trap that thinks the gateway will fire its
- * net is the worst possible confusion this system has. ESP-NOW's broadcast
- * address delivers a GATEWAY_HELLO probe to every board on the channel
- * regardless of who it was meant for, release included -- the safety here
- * is the same one apps/release/main.c's own `default:` case (an unhandled
- * msg_type is logged and ignored, never answered) and apps/gateway/main.c's
- * own dispatch (which never implements a case for LINK_MSG_PING) already
- * give for free: a message type an app does not recognise is silently not
- * theirs to answer. Four distinct values keep that true in both directions
- * without needing to touch apps/release/main.c at all for this change.
- *
- *   GATEWAY_HELLO / GATEWAY_PRESENT: the discovery pair, same shape as
- *   PING/RELEASE_STATE above -- a STATION_LINK_GATEWAY reader broadcasts
- *   GATEWAY_HELLO the way discover_release() broadcasts PING, and only a
- *   gateway ever answers, with GATEWAY_PRESENT, empty payload (existence is
- *   the whole message, the way this link's own PING already carries none).
+ *   GATEWAY_HELLO / GATEWAY_PRESENT: the discovery pair -- a trap
+ *   broadcasts GATEWAY_HELLO, and only a gateway ever answers with
+ *   GATEWAY_PRESENT, empty payload (existence is the whole message).
  *
  *   STATION_UPLINK / STATION_DOWNLINK: the actual bridge traffic. The
  *   payload of either is an ENTIRE, untouched station-protocol
@@ -85,14 +52,10 @@
  *   rather than trusting this comment to still be true after either
  *   budget changes.
  *
- * NOT YET in docs/protocol/messages.md's own trigger-link catalogue, for
- * the same reason LINK_MSG_DISARM above is not: that document was
- * read-only for this change. None of these four ever reach the station --
- * only apps/reader/main.c's STATION_UPLINK payload and
- * apps/gateway/main.c's STATION_DOWNLINK payload do, and both are already
- * exactly the frames messages.md's uplink/downlink tables describe -- but
- * messages.md's own trigger-link table should still gain these four rows
- * before a field build ships. */
+ * None of these ever reach the station: only the STATION_UPLINK payload a
+ * trap sends and the STATION_DOWNLINK payload the gateway sends do, and
+ * both are exactly the frames docs/protocol/messages.md's uplink/downlink
+ * tables describe. */
 #define LINK_MSG_GATEWAY_HELLO      0xA6
 #define LINK_MSG_GATEWAY_PRESENT    0xA7
 #define LINK_MSG_STATION_UPLINK     0xA8

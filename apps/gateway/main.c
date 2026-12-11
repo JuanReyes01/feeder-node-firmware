@@ -1,9 +1,8 @@
-/* Device 3 -- gateway: bridges the station link between ESP-NOW and
- * USB-serial, so no trap and no reader needs Wi-Fi or an access point at
- * all.
+/* The gateway: bridges the station link between ESP-NOW and USB-serial,
+ * so no trap needs Wi-Fi or an access point at all.
  *
- *   reader  <--ESP-NOW-->  release        (the trigger link, untouched)
- *   reader  <--ESP-NOW-->  gateway  <--USB serial-->  the station
+ *   trap  <--ESP-NOW-->  gateway  <--USB serial-->  the station
+ *   trap  <--ESP-NOW-->  trap (relay)  <--ESP-NOW-->  gateway   (one hop)
  *
  * Why this board exists rather than a Wi-Fi/TCP station link:
  * docs/protocol/messages.md's own two-link table already names the station
@@ -14,8 +13,8 @@
  * ASSOCIATE with an access point, and once associated, the Wi-Fi driver's
  * own "Home Channel" rule hands that radio's channel to the AP -- which
  * drags the reader's own ESP-NOW channel with it (trigger_link.h's own
- * header comment has the full argument) and can silently strand the
- * release the moment the AP picks, or changes to, a channel other than
+ * header comment has the full argument) and can silently strand every
+ * other board the moment the AP picks, or changes to, a channel other than
  * TRIGGER_LINK_CHANNEL. If no board ever associates with an AP, nothing can
  * move channels. This board, and apps/reader/main.c's own
  * STATION_LINK_GATEWAY build, are how a reader reaches the station without
@@ -26,7 +25,7 @@
  *
  * 1. The station does not change at all. It keeps running `--transport
  *    serial` against this board's USB port, and the bytes on that wire are
- *    byte-identical to what a reader on env:reader14 already writes to its
+ *    byte-identical to what a trap built without STATION_LINK_GATEWAY writes to its
  *    own UART0: apps/reader/main.c's send_station_frame() calls the exact
  *    same link_frame_encode() it always did, unconditionally, before
  *    branching on transport -- see that function's own comment. This
@@ -68,18 +67,13 @@
  * means here, in particular GATEWAY_ROUTE_DEST_UNKNOWN, which this file
  * refuses to paper over by broadcasting.
  *
- * ---- Never mistaken for a release, never mistaken by one ------------------
+ * ---- Never mistaken for a trap -----------------------------------------------
  *
- * A reader's discover_release() broadcasts LINK_MSG_PING and pairs with
- * whoever answers LINK_MSG_RELEASE_STATE; a trap that mistook this board
- * for its release -- or mistook a release for this board -- is the worst
- * confusion this system has (a trap that thinks the gateway will fire its
- * net). This file never implements a case for LINK_MSG_PING, and never
- * emits LINK_MSG_RELEASE_STATE: link_frame.h's own comment on
- * LINK_MSG_GATEWAY_HELLO/_PRESENT explains why four distinct message types,
- * not a shared pair, are what keeps both directions safe without needing to
- * change apps/release/main.c at all -- its own `default:` case already
- * logs and ignores anything this board sends it.
+ * Only a gateway answers GATEWAY_HELLO with GATEWAY_PRESENT; a trap that
+ * reaches the gateway answers with RELAY_PRESENT instead, and a trap takes a
+ * gateway over any relay (link_frame.h's own comment on these message
+ * types). A message type this board does not recognise is logged and
+ * ignored, never answered.
  *
  * ---- A reboot's honest consequences ----------------------------------------
  *
@@ -105,8 +99,8 @@
  * nothing here precludes it: trigger_link_init() already owns the one
  * esp_wifi_set_protocol() call site any board would need to add it at, and
  * this board asks for nothing else from the Wi-Fi driver that LR mode would
- * change. Enabling it would require every board on this channel -- reader,
- * release, and this one -- to set the same protocol bitmask, the same way
+ * change. Enabling it would require every board on this channel -- the traps
+ * and this one -- to set the same protocol bitmask, the same way
  * they must already all agree on TRIGGER_LINK_CHANNEL.
  *
  * ---- A genuine crash still corrupts the wire, and this board accepts that --
@@ -188,8 +182,8 @@
 static const char *TAG = "gateway";
 
 /* This board's own trigger-link identity -- arbitrary, and deliberately
- * distinct from every trap's own compiled-in NODE_ID (reader=1, release=2,
- * and any future trap uses its own >= 1): nothing on either link ever keys
+ * distinct from every trap's own node_id (taken from its MAC,
+ * components/node_identity, always >= 0x0010): nothing on either link ever keys
  * routing on THIS value (gateway_route_h's own table keys on the SENDER's
  * MAC and the INNER station frame's own node_id, never on this outer
  * envelope's node_id), so 0 costs nothing and reads, in a packet capture,
@@ -218,6 +212,17 @@ _Static_assert(LINK_HEADER_BYTES + STATION_READS_MAX_PAYLOAD_BYTES <= LINK_PAYLO
 #define STATION_UART       UART_NUM_0
 #define STATION_BAUD       115200
 #define STATION_RX_CHUNK   64
+/* The UART driver's receive ring. It used to be STATION_RX_CHUNK * 4 = 256
+ * bytes, with the loop below taking one 64-byte chunk per pass -- and a pass
+ * can wait GATEWAY_LOOP_IDLE_MS (20 ms) for radio traffic, while 115200 baud
+ * delivers ~230 bytes in that time. By that arithmetic a burst of three or
+ * more full SET_TARGETS parts (~205 bytes each on the wire) outruns the ring
+ * plus the 128-byte FIFO: bytes are dropped and the COBS frame they belonged
+ * to never decodes (worked out 2026-12-07 while raising the list of interest
+ * past 78 tags, not seen on the bench -- two parts at a time were). The loop
+ * now drains everything buffered every pass, and the ring holds about a
+ * third of a second of the line, many times what one 20 ms wait lets in. */
+#define STATION_RX_BUFFER  4096
 
 /* How long gateway_main()'s one blocking wait yields for when nothing is
  * pending -- see that function's own call site comment.
@@ -241,9 +246,7 @@ _Static_assert(LINK_HEADER_BYTES + STATION_READS_MAX_PAYLOAD_BYTES <= LINK_PAYLO
  * uart_read_bytes() call, consistent with a loop that never blocked long
  * enough anywhere else to be caught doing something different.
  *
- * 20 ms mirrors components/trap_cycle's own TRAP_CYCLE_TICK_MS --
- * apps/release/main.c's own precedent for pacing a whole loop off one
- * trigger_link_receive() call -- and clears the >=1-tick floor with
+ * 20 ms mirrors components/trap_cycle's own TRAP_CYCLE_TICK_MS and clears the >=1-tick floor with
  * margin. See the _Static_assert directly below, which pins that floor at
  * compile time using the real FreeRTOS macro rather than trusting this
  * comment alone to keep it from shrinking back under one tick unnoticed.
@@ -268,7 +271,7 @@ static void station_uart_init(void)
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    ESP_ERROR_CHECK(uart_driver_install(STATION_UART, STATION_RX_CHUNK * 4, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(STATION_UART, STATION_RX_BUFFER, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(STATION_UART, &config));
     ESP_ERROR_CHECK(uart_set_pin(STATION_UART, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
@@ -396,10 +399,8 @@ void gateway_main(void)
     gateway_route_init(&routes);
     cobs_stream_init(&station_rx_stream);
 
-    /* NULL: this board never carries an IP, only ESP-NOW -- the same
-     * argument trigger_link_init()'s own header comment and
-     * apps/release/main.c's call site already make for the release. A
-     * gateway has no more use for a Wi-Fi STA netif than a release does. */
+    /* NULL: this board never carries an IP, only ESP-NOW -- see
+     * trigger_link_init()'s own header comment. */
     ESP_ERROR_CHECK(trigger_link_init(GATEWAY_NODE_ID, NULL));
 
     ESP_LOGI(TAG, "gateway up: bridging ESP-NOW station traffic to UART0");
@@ -412,10 +413,7 @@ void gateway_main(void)
          * GATEWAY_LOOP_IDLE_MS for a frame; `first` then flips false, and
          * every further call this pass (more frames already queued, or
          * none) uses timeout 0 -- so there is at most one real wait per
-         * pass, the same "one blocking call paces the whole loop" shape
-         * apps/release/main.c's own main loop already uses
-         * (trigger_link_receive(&rx, TRAP_CYCLE_TICK_MS)), not a new
-         * pattern invented for this board. See GATEWAY_LOOP_IDLE_MS's own
+         * pass, "one blocking call paces the whole loop". See GATEWAY_LOOP_IDLE_MS's own
          * comment for why this must be a REAL wait, not merely a
          * nonblocking poll dressed up as one. */
         bool first = true;
@@ -440,35 +438,37 @@ void gateway_main(void)
             } else if (frame.msg_type == LINK_MSG_STATION_UPLINK) {
                 handle_uplink_from_trap(&frame, rx.peer);
             }
-            /* Anything else (LINK_MSG_FIRE/FIRED/PING/RELEASE_STATE/DISARM,
-             * a stray GATEWAY_PRESENT from a peer this board never asked)
+            /* Anything else (RELAY_PRESENT, a stray GATEWAY_PRESENT from a peer this board never asked)
              * reaches this board too, since ESP-NOW's broadcast address and
              * this board's own MAC both deliver here regardless of intent
              * -- but none of it is this bridge's concern, and it is
-             * silently not answered, the same discipline
-             * apps/release/main.c's own `default:` case already applies to
-             * whatever IT does not recognise. */
+             * silently not answered. */
         }
 
+        /* Everything the station has sent since the last pass, not one
+         * chunk of it -- see STATION_RX_BUFFER's own comment. Bounded: the
+         * line cannot deliver faster than this drains it. */
         uint8_t chunk[STATION_RX_CHUNK];
-        int len = uart_read_bytes(STATION_UART, chunk, sizeof(chunk), 0);
-        for (int i = 0; i < len; i++) {
-            uint8_t frame_buf[COBS_MAX_FRAME_BYTES];
-            size_t frame_len = 0;
-            if (!cobs_stream_feed(&station_rx_stream, chunk[i], frame_buf, sizeof(frame_buf), &frame_len)) {
-                continue;
-            }
+        int len;
+        while ((len = uart_read_bytes(STATION_UART, chunk, sizeof(chunk), 0)) > 0) {
+            for (int i = 0; i < len; i++) {
+                uint8_t frame_buf[COBS_MAX_FRAME_BYTES];
+                size_t frame_len = 0;
+                if (!cobs_stream_feed(&station_rx_stream, chunk[i], frame_buf, sizeof(frame_buf), &frame_len)) {
+                    continue;
+                }
 
-            link_frame_t frame;
-            if (!link_frame_decode(frame_buf, frame_len, &frame)) {
-                /* Malformed: no node_id this board can trust enough to
-                 * route by. Dropped -- there is no reverse channel to the
-                 * station for "your own frame did not decode" that would
-                 * not itself require interpreting station-protocol bytes
-                 * this board has no business parsing (requirement 2). */
-                continue;
+                link_frame_t frame;
+                if (!link_frame_decode(frame_buf, frame_len, &frame)) {
+                    /* Malformed: no node_id this board can trust enough to
+                     * route by. Dropped -- there is no reverse channel to the
+                     * station for "your own frame did not decode" that would
+                     * not itself require interpreting station-protocol bytes
+                     * this board has no business parsing (requirement 2). */
+                    continue;
+                }
+                handle_downlink_from_station(&frame, frame_buf, frame_len);
             }
-            handle_downlink_from_station(&frame, frame_buf, frame_len);
         }
 
         /* No delay here, deliberately: the trigger_link_receive() call at
